@@ -190,6 +190,49 @@ config:
 
 ---
 
+## Google Cloud upstream authentication
+
+A proxy repository with `proxyConfig.remote_auth: "gcp"` authenticates to its
+upstream (Artifact Registry) with the pod's own Google identity instead of a
+stored password. The chart forwards the two startup settings through its
+ConfigMap, only when they are set:
+
+| Helm value | Application key | Default | Meaning |
+| --- | --- | --- | --- |
+| `config.outbound.cloudAuth.gcp.enabled` | `outbound.cloud_auth.gcp.enabled` | `false` | Allow `remote_auth: "gcp"` on proxy repositories |
+| `config.outbound.cloudAuth.gcp.allowedHosts` | `outbound.cloud_auth.gcp.allowed_hosts` | `[]` (server default `["*.pkg.dev"]`) | Hosts the token may be sent to: exact names or `*.<suffix>` with at least two labels in the suffix |
+
+An empty `allowedHosts` keeps the server default; to allow nothing, leave
+`enabled: false`. The identity comes from Application Default Credentials and
+is given to the pod with what the chart already exposes:
+
+- **GKE Workload Identity:** annotate the ServiceAccount, e.g.
+  `serviceAccount.annotations."iam.gke.io/gcp-service-account"`, or grant the
+  Kubernetes ServiceAccount itself through a Workload Identity principal.
+- **Workload identity federation (EKS with IRSA, other clusters):** mount the
+  `external_account` configuration file (no secret in it) and the projected
+  service account token it reads with `extraVolumes`/`extraVolumeMounts`, and
+  point `GOOGLE_APPLICATION_CREDENTIALS` at the file with `extraEnv`.
+
+```yaml
+config:
+  outbound:
+    cloudAuth:
+      gcp:
+        enabled: true
+        allowedHosts: ["europe-west1-docker.pkg.dev"]
+extraEnv:
+  - name: GOOGLE_APPLICATION_CREDENTIALS
+    value: /var/run/gcp/credential-configuration.json
+```
+
+The identity needs `roles/artifactregistry.reader` on the repositories it
+proxies. See the [GCP workload identity guide](../../../docs/gcp-workload-identity.md)
+for the full setup and the caveats (rollback, anonymous access, the metadata
+range).
+
+---
+
 ## Adding further local blob stores
 
 The chart mounts the blob PVC at `storage.local.mountPath` (default `/blobs`)

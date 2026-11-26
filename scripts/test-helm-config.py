@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The chart must expose the request rate limit and a generic extraEnv.
+"""The chart must expose the request rate limit, a generic extraEnv and
+outbound.cloud_auth.gcp.
 
 Two gaps made the limit unusable from a chart install (#721):
 
@@ -39,6 +40,12 @@ def expect(text: str, needle: str, what: str) -> None:
         sys.exit(1)
 
 
+def expect_absent(text: str, needle: str, what: str) -> None:
+    if needle in text:
+        print(f"unexpected in the rendered chart: {needle} ({what})", file=sys.stderr)
+        sys.exit(1)
+
+
 def main() -> int:
     # The defaults have to match the application defaults
     # (internal/config/config.go): a chart that pins a different number would
@@ -67,7 +74,23 @@ def main() -> int:
     expect(extra, "name: NEXSPENCE_LOG_LEVEL", "extraEnv name")
     expect(extra, "value: debug", "extraEnv value")
 
-    print("chart exposes the rate limit and extraEnv")
+    # outbound.cloud_auth.gcp is only emitted when set, so a default install
+    # keeps the server's defaults (provider off, ["*.pkg.dev"]).
+    gcp_env = "NEXSPENCE_OUTBOUND_CLOUD_AUTH_GCP_"
+    expect_absent(default, gcp_env, "cloud auth left to the server defaults")
+    gcp = render(
+        "--set", "config.outbound.cloudAuth.gcp.enabled=true",
+        "--set", "config.outbound.cloudAuth.gcp.allowedHosts={europe-west1-docker.pkg.dev,*.googleapis.com}",
+    )
+    expect(gcp, gcp_env + 'ENABLED: "true"', "cloud auth enabled")
+    expect(gcp, gcp_env + 'ALLOWED_HOSTS: "europe-west1-docker.pkg.dev,*.googleapis.com"',
+           "cloud auth allowed hosts, comma-separated")
+    enabled_only = render("--set", "config.outbound.cloudAuth.gcp.enabled=true")
+    expect(enabled_only, gcp_env + 'ENABLED: "true"', "cloud auth enabled")
+    expect_absent(enabled_only, gcp_env + "ALLOWED_HOSTS",
+                  "an empty allowedHosts keeps the server default")
+
+    print("chart exposes the rate limit, extraEnv and outbound.cloud_auth.gcp")
     return 0
 
 

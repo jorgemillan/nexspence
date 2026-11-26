@@ -43,6 +43,9 @@ RENDERS = [
     # name out of the check.
     ["--set", "config.helm.indexCacheTTL=30s"],
     ["--set", "config.outbound.allowedInternalCidrs={10.0.0.0/8}"],
+    # Both are omitted by default, so the server defaults apply.
+    ["--set", "config.outbound.cloudAuth.gcp.enabled=true",
+     "--set", "config.outbound.cloudAuth.gcp.allowedHosts={europe-west1-docker.pkg.dev}"],
     [
         "--set", "oidc.enabled=true",
         "--set", "oidc.googleAdminSDK.enabled=true",

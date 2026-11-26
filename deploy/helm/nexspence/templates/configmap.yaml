@@ -21,6 +21,16 @@ data:
   {{- if .allowedInternalCidrs }}
   NEXSPENCE_OUTBOUND_ALLOWED_INTERNAL_CIDRS: {{ .allowedInternalCidrs | join "," | quote }}
   {{- end }}
+  {{- with .cloudAuth }}
+  {{- with .gcp }}
+  {{- if .enabled }}
+  NEXSPENCE_OUTBOUND_CLOUD_AUTH_GCP_ENABLED: "true"
+  {{- end }}
+  {{- if .allowedHosts }}
+  NEXSPENCE_OUTBOUND_CLOUD_AUTH_GCP_ALLOWED_HOSTS: {{ .allowedHosts | join "," | quote }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
   {{- end }}
   NEXSPENCE_PROXY_MAX_CONNS_PER_HOST: {{ .Values.config.proxy.maxConnsPerHost | quote }}
   NEXSPENCE_PROXY_MAX_INFLIGHT_PER_HOST: {{ .Values.config.proxy.maxInflightPerHost | quote }}

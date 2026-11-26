@@ -37,6 +37,17 @@ outbound:
   # credential theft. Name a range here when you genuinely proxy an on-prem
   # registry — it is the one way to reach an internal address.
   allowed_internal_cidrs: []   # e.g. ["10.20.0.0/16", "registry.internal.example.com is resolved, so use its range"]
+  # Proxy repositories with proxyConfig.remote_auth "gcp" send a Google access
+  # token from the process's Application Default Credentials (GKE Workload
+  # Identity, a workload identity federation file, gcloud on a workstation)
+  # instead of a stored password. Off by default. allowed_hosts lists where the
+  # token may go: exact host names or "*.<suffix>" with at least two labels in
+  # the suffix; an empty list allows nothing. A wildcard outside pkg.dev and
+  # googleapis.com logs a warning at startup. See docs/gcp-workload-identity.md.
+  cloud_auth:
+    gcp:
+      enabled: false
+      allowed_hosts: ["*.pkg.dev"]
 
 database:
   dsn: "postgres://nexspence:nexspence@localhost:5432/nexspence?sslmode=disable"

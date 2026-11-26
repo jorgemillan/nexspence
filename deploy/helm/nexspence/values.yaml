@@ -68,6 +68,21 @@ config:
   # address. Emitted as NEXSPENCE_OUTBOUND_ALLOWED_INTERNAL_CIDRS (comma-separated).
   outbound:
     allowedInternalCidrs: []
+    # Proxy repositories with proxyConfig.remote_auth "gcp" authenticate to
+    # their upstream with the pod's Google identity (Application Default
+    # Credentials: GKE Workload Identity, a workload identity federation file).
+    # See docs/gcp-workload-identity.md.
+    cloudAuth:
+      gcp:
+        # -- Allow remote_auth "gcp" on proxy repositories. Emitted as
+        # NEXSPENCE_OUTBOUND_CLOUD_AUTH_GCP_ENABLED only when true.
+        enabled: false
+        # -- Hosts the Google access token may be sent to: exact names or
+        # "*.<suffix>" with at least two labels in the suffix. Empty keeps the
+        # server default ["*.pkg.dev"] (Artifact Registry); to allow nothing,
+        # leave enabled false. Emitted as
+        # NEXSPENCE_OUTBOUND_CLOUD_AUTH_GCP_ALLOWED_HOSTS (comma-separated).
+        allowedHosts: []
   proxy:
     # -- TCP connections per upstream host and transport (HTTP/2 streams share connections). 0 selects default 64, not unlimited; negatives are rejected.
     maxConnsPerHost: 64
