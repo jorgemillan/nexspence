@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,7 +14,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/config"
 	"github.com/nexspence-oss/nexspence/internal/netguard"
 )
@@ -182,4 +185,93 @@ func writeTestSigningKey(t *testing.T) string {
 	path := filepath.Join(t.TempDir(), "terraform-signing-key.asc")
 	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o600))
 	return path
+}
+
+// resetCloudAuth restores the process-wide cloud-auth policy when the test
+// ends: checkStartupSecurity installs it.
+func resetCloudAuth(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() { _, _ = cloudauth.Configure(cloudauth.Policy{}) })
+}
+
+func observedLogger() (*zap.SugaredLogger, *observer.ObservedLogs) {
+	core, logs := observer.New(zap.InfoLevel)
+	return zap.New(core).Sugar(), logs
+}
+
+// CA8: an entry the grammar refuses stops the server, with the key and the
+// entry in the message — also with the provider off, so a typo is caught
+// before it is switched on.
+func TestCheckStartupSecurity_InvalidCloudAuthHosts_Refuses(t *testing.T) {
+	for _, entry := range []string{"*", "*.dev", "10.0.0.1", "https://x.pkg.dev", "x.pkg.dev:443"} {
+		for _, enabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s enabled=%v", entry, enabled), func(t *testing.T) {
+				resetCloudAuth(t)
+				cfg := secureCfg()
+				cfg.Outbound.CloudAuth.GCP.Enabled = enabled
+				cfg.Outbound.CloudAuth.GCP.AllowedHosts = []string{"*.pkg.dev", entry}
+
+				err := checkStartupSecurity(cfg, zap.NewNop().Sugar())
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), fmt.Sprintf("invalid outbound.cloud_auth.gcp.allowed_hosts: entry %q", entry))
+				assert.False(t, cloudauth.Current().Enabled, "a refused policy is not installed")
+			})
+		}
+	}
+}
+
+// The validated policy is installed with the server-wide forward proxy, which
+// the token endpoints on the internet are reached through.
+func TestCheckStartupSecurity_CloudAuth_IsApplied(t *testing.T) {
+	resetCloudAuth(t)
+	cfg := secureCfg()
+	cfg.Outbound.CloudAuth.GCP.Enabled = true
+	cfg.Outbound.CloudAuth.GCP.AllowedHosts = []string{"Europe-West1-Docker.pkg.dev", " *.pkg.dev "}
+	cfg.Proxy.HTTPProxy = "http://proxy.internal:3128"
+	cfg.Proxy.HTTPSProxy = "http://proxy.internal:3129"
+	cfg.Proxy.NoProxy = "localhost"
+	cfg.Proxy.Username = "u"
+	cfg.Proxy.Password = "p"
+	cfg.Proxy.SOCKS5Proxy = "socks5://ignored:1080"
+
+	log, logs := observedLogger()
+	require.NoError(t, checkStartupSecurity(cfg, log))
+
+	assert.Equal(t, cloudauth.Policy{
+		Enabled:      true,
+		AllowedHosts: []string{"europe-west1-docker.pkg.dev", "*.pkg.dev"},
+		Proxy: cloudauth.ProxySettings{
+			HTTPProxy: "http://proxy.internal:3128", HTTPSProxy: "http://proxy.internal:3129",
+			NoProxy: "localhost", Username: "u", Password: "p",
+		},
+	}, cloudauth.Current())
+	assert.Equal(t, 1, logs.FilterMessageSnippet("outbound.cloud_auth.gcp is enabled").Len())
+}
+
+// CA8: a wildcard reaching beyond Google's domains boots with a warning; the
+// default list and an exact host do not warn.
+func TestCheckStartupSecurity_CloudAuth_WideWildcardWarns(t *testing.T) {
+	resetCloudAuth(t)
+	cfg := secureCfg()
+	cfg.Outbound.CloudAuth.GCP.AllowedHosts = []string{"*.pkg.dev", "*.example.com", "registry.example.org"}
+
+	log, logs := observedLogger()
+	require.NoError(t, checkStartupSecurity(cfg, log))
+
+	warned := logs.FilterLevelExact(zap.WarnLevel).FilterMessageSnippet("allowed_hosts").All()
+	require.Len(t, warned, 1)
+	assert.Contains(t, warned[0].Message, `"*.example.com"`)
+}
+
+func TestCheckStartupSecurity_CloudAuth_DefaultIsQuiet(t *testing.T) {
+	resetCloudAuth(t)
+	cfg := secureCfg()
+	cfg.Outbound.CloudAuth.GCP.AllowedHosts = []string{"*.pkg.dev"}
+
+	log, logs := observedLogger()
+	require.NoError(t, checkStartupSecurity(cfg, log))
+
+	assert.Zero(t, logs.FilterMessageSnippet("cloud_auth").Len(), "the default config logs nothing about cloud auth")
+	assert.Equal(t, []string{"*.pkg.dev"}, cloudauth.Current().AllowedHosts)
+	assert.False(t, cloudauth.Current().Enabled)
 }

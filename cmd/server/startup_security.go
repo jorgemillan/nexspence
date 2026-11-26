@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/nexspence-oss/nexspence/internal/api"
+	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/config"
 	"github.com/nexspence-oss/nexspence/internal/formats/terraform"
 	"github.com/nexspence-oss/nexspence/internal/logger"
@@ -51,6 +52,14 @@ func checkStartupSecurity(cfg *config.Config, log logger.Logger) error {
 		}
 	}
 
+	// The hosts the server's cloud identity may authenticate to come from
+	// configuration too; a malformed entry could hand the token to a host the
+	// operator never meant, so it refuses to boot. Validated even with the
+	// provider off, so a typo surfaces before it is switched on.
+	if err := configureCloudAuth(cfg, log); err != nil {
+		return err
+	}
+
 	// Fail closed on shipped insecure defaults unless explicitly allowed
 	// (local dev / quick-start sets auth.allow_insecure_defaults=true).
 	insecureJWT := config.IsDevDefaultJWTSecret(cfg.Auth.JWTSecret)
@@ -92,6 +101,35 @@ func validateTerraformSigningKey(keyPath string) error {
 	}
 	if _, err := signer.SignDetached([]byte("nexspence terraform signing key probe")); err != nil {
 		return err
+	}
+	return nil
+}
+
+// configureCloudAuth validates outbound.cloud_auth and installs it, with the
+// server-wide forward proxy the token endpoints are reached through
+// (proxy.socks5_proxy does not apply to them).
+func configureCloudAuth(cfg *config.Config, log logger.Logger) error {
+	gcp := cfg.Outbound.CloudAuth.GCP
+	warnings, err := cloudauth.Configure(cloudauth.Policy{
+		Enabled:      gcp.Enabled,
+		AllowedHosts: gcp.AllowedHosts,
+		Proxy: cloudauth.ProxySettings{
+			HTTPProxy:  cfg.Proxy.HTTPProxy,
+			HTTPSProxy: cfg.Proxy.HTTPSProxy,
+			NoProxy:    cfg.Proxy.NoProxy,
+			Username:   cfg.Proxy.Username,
+			Password:   cfg.Proxy.Password,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("invalid outbound.cloud_auth.gcp.allowed_hosts: %w", err)
+	}
+	for _, w := range warnings {
+		log.Warn(w)
+	}
+	if gcp.Enabled {
+		log.Info("outbound.cloud_auth.gcp is enabled — proxies with remote_auth \"gcp\" send the server's Google access token to these hosts",
+			"allowed_hosts", cloudauth.Current().AllowedHosts)
 	}
 	return nil
 }

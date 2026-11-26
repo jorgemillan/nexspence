@@ -899,3 +899,66 @@ func TestLoad_SBOMRejectsInvalidSettings(t *testing.T) {
 		})
 	}
 }
+
+// minimalConfig writes the least Load needs plus extra, and returns its path.
+func minimalConfig(t *testing.T, extra string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := "" +
+		"database:\n  dsn: \"postgres://u:p@localhost:5432/db?sslmode=disable\"\n" +
+		"auth:\n  jwt_secret: \"a-unique-production-secret-at-least-32b\"\n" + extra
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	return path
+}
+
+// The provider is off and Artifact Registry is the only allowed destination
+// until the operator says otherwise.
+func TestLoad_CloudAuth_Defaults(t *testing.T) {
+	cfg, err := Load(minimalConfig(t, ""))
+	require.NoError(t, err)
+	assert.False(t, cfg.Outbound.CloudAuth.GCP.Enabled)
+	assert.Equal(t, []string{"*.pkg.dev"}, cfg.Outbound.CloudAuth.GCP.AllowedHosts)
+	assert.Empty(t, cfg.UnknownKeys)
+}
+
+func TestLoad_CloudAuth_FromFile(t *testing.T) {
+	cfg, err := Load(minimalConfig(t, "outbound:\n  cloud_auth:\n    gcp:\n      enabled: true\n"+
+		"      allowed_hosts: [\"europe-west1-docker.pkg.dev\", \"*.googleapis.com\"]\n"))
+	require.NoError(t, err)
+	assert.True(t, cfg.Outbound.CloudAuth.GCP.Enabled)
+	assert.Equal(t, []string{"europe-west1-docker.pkg.dev", "*.googleapis.com"}, cfg.Outbound.CloudAuth.GCP.AllowedHosts)
+	assert.Empty(t, cfg.UnknownKeys)
+}
+
+// Both settings reach the Config from the environment — the bool and the
+// comma-separated list — and neither variable is reported as unknown.
+func TestLoad_CloudAuth_EnvOverride(t *testing.T) {
+	t.Setenv("NEXSPENCE_OUTBOUND_CLOUD_AUTH_GCP_ENABLED", "true")
+	t.Setenv("NEXSPENCE_OUTBOUND_CLOUD_AUTH_GCP_ALLOWED_HOSTS", "europe-west1-docker.pkg.dev,us-maven.pkg.dev")
+
+	cfg, err := Load(minimalConfig(t, ""))
+	require.NoError(t, err)
+	assert.True(t, cfg.Outbound.CloudAuth.GCP.Enabled)
+	assert.Equal(t, []string{"europe-west1-docker.pkg.dev", "us-maven.pkg.dev"}, cfg.Outbound.CloudAuth.GCP.AllowedHosts)
+	assert.Empty(t, cfg.UnknownKeys)
+}
+
+// An empty variable is an empty list, which allows nothing (not the default).
+func TestLoad_CloudAuth_EmptyEnvAllowsNothing(t *testing.T) {
+	t.Setenv("NEXSPENCE_OUTBOUND_CLOUD_AUTH_GCP_ALLOWED_HOSTS", "")
+
+	cfg, err := Load(minimalConfig(t, ""))
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Outbound.CloudAuth.GCP.AllowedHosts)
+	assert.Empty(t, cfg.UnknownKeys)
+}
+
+// A key spelled the chart's way is reported with the real one.
+func TestLoad_CloudAuth_ChartSpellingReported(t *testing.T) {
+	cfg, err := Load(minimalConfig(t, "outbound:\n  cloudAuth:\n    gcp:\n      enabled: true\n"))
+	require.NoError(t, err)
+	assert.False(t, cfg.Outbound.CloudAuth.GCP.Enabled)
+	assert.Equal(t, []string{
+		`config key "outbound.cloudauth" is not a setting and is ignored (did you mean "outbound.cloud_auth"?)`,
+	}, cfg.UnknownKeys)
+}

@@ -98,6 +98,27 @@ type OutboundConfig struct {
 	// credential theft. On-prem deployments that genuinely proxy an internal
 	// registry name that range here.
 	AllowedInternalCIDRs []string `mapstructure:"allowed_internal_cidrs"`
+	// CloudAuth lets a proxy repository authenticate to its upstream with
+	// the server's own cloud identity (proxyConfig.remote_auth) instead of a
+	// stored secret.
+	CloudAuth CloudAuthConfig `mapstructure:"cloud_auth"`
+}
+
+// CloudAuthConfig holds one section per cloud identity provider.
+type CloudAuthConfig struct {
+	GCP GCPCloudAuthConfig `mapstructure:"gcp"`
+}
+
+// GCPCloudAuthConfig governs proxyConfig.remote_auth "gcp": a Google access
+// token from the process's Application Default Credentials (GKE Workload
+// Identity, a workload identity federation file, gcloud credentials).
+type GCPCloudAuthConfig struct {
+	// Enabled must be true before any proxy may use remote_auth "gcp".
+	Enabled bool `mapstructure:"enabled"`
+	// AllowedHosts are the hosts the token may be sent to: exact names or
+	// "*.<suffix>" with at least two labels in the suffix. Defaults to
+	// ["*.pkg.dev"] (Artifact Registry); an empty list allows nothing.
+	AllowedHosts []string `mapstructure:"allowed_hosts"`
 }
 
 // ProxyConfig configures proxy metadata buffering and the server-wide outbound
@@ -701,6 +722,8 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("http.cors_origins", []string{})
 	v.SetDefault("http.trusted_proxies", []string{})
 	v.SetDefault("outbound.allowed_internal_cidrs", []string{})
+	v.SetDefault("outbound.cloud_auth.gcp.enabled", false)
+	v.SetDefault("outbound.cloud_auth.gcp.allowed_hosts", []string{"*.pkg.dev"})
 	v.SetDefault("http.csp", "")
 	v.SetDefault("http.base_url", "http://localhost:8081")
 	// Viper bug: AutomaticEnv + Unmarshal silently skips keys that have no

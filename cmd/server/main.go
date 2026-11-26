@@ -23,6 +23,7 @@ import (
 	"github.com/nexspence-oss/nexspence/internal/api"
 	"github.com/nexspence-oss/nexspence/internal/audit"
 	"github.com/nexspence-oss/nexspence/internal/auth"
+	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/config"
 	"github.com/nexspence-oss/nexspence/internal/db"
 	"github.com/nexspence-oss/nexspence/internal/domain"
@@ -64,6 +65,7 @@ func cmdServe() *cobra.Command {
 			log := logger.New(cfg.Log.Level, cfg.Log.Format)
 			log.Info("starting nexspence", "version", Version, "addr", cfg.HTTP.Addr)
 			repoproxy.SetLogger(log)
+			cloudauth.SetLogger(log)
 			warnUnknownKeys(cfg, log)
 
 			if err := configureUpstreamProxy(cfg, log); err != nil {
