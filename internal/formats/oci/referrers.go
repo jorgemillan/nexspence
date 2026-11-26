@@ -149,6 +149,12 @@ func (h *Handler) proxyReferrers(c *gin.Context, repo *domain.Repository, imageN
 	// upstreamQuery.
 	resp, _, err := fetchUpstreamForImage(c.Request.Context(), repo, upImage, imageName,
 		"/referrers/"+subjectDigest, upstreamQuery(c), hdr)
+	if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+		// A cloud-authenticated proxy that could not authenticate: the fixed
+		// message and nothing more, to the client and to the webhook.
+		h.upstreamUnusable(c, repo, repoPath, "", "UNKNOWN", repoproxy.UpstreamAuthFailedMessage)
+		return
+	}
 	if err != nil {
 		// No response at all: DNS failure, refused connection, TLS error, timeout,
 		// the SSRF guard, or a proxy_config that cannot even produce a URL. The

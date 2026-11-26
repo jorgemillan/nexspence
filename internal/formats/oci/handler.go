@@ -279,6 +279,10 @@ func (h *Handler) handleManifests(c *gin.Context, repoName, imageName, reference
 		if repo != nil && repo.Type == domain.TypeProxy {
 			maskUpstreamAuthMiss(c)
 			if err := h.proxyManifest(c, repo, imageName, reference); err != nil {
+				if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+					writeUpstreamAuthError(c)
+					return
+				}
 				dockerError(c, http.StatusBadGateway, "UNKNOWN", err.Error())
 			}
 			return
@@ -592,7 +596,7 @@ func (h *Handler) handleBlobs(c *gin.Context, repoName, imageName, digest string
 			// through the group too, and the member that 401s on the manifest
 			// 401s on the blob.
 			maskUpstreamAuthMiss(c)
-			opts := repoproxy.ServeOptions{}
+			opts := repoproxy.ServeOptions{WriteUpstreamAuthError: writeUpstreamAuthError}
 			if upImage.fallback != "" {
 				// The upstream may know this image under another name — a
 				// Docker Hub official image under "library/" (#757).
@@ -1119,6 +1123,13 @@ func storeError(c *gin.Context, err error) {
 		return
 	}
 	dockerError(c, status, "UNKNOWN", err.Error())
+}
+
+// writeUpstreamAuthError answers a proxy request whose upstream fetch failed
+// with repoproxy.ErrUpstreamAuth — a cloud-authenticated repository that could
+// not authenticate — with the fixed message in the Docker error envelope.
+func writeUpstreamAuthError(c *gin.Context) {
+	dockerError(c, http.StatusBadGateway, "UNKNOWN", repoproxy.UpstreamAuthFailedMessage)
 }
 
 func dockerError(c *gin.Context, status int, code, message string) {

@@ -2,6 +2,7 @@ package npm
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -197,6 +198,10 @@ func (h *Handler) serveProxySearch(c *gin.Context, repo *domain.Repository, page
 			query = q.Encode()
 		}
 		doc, raw, status, err := fetchSearch(c, repo, query)
+		if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+			repoproxy.RespondUpstreamAuthFailed(c)
+			return
+		}
 		if err != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 			return
