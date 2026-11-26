@@ -87,7 +87,11 @@ func warnTokenFailure(ctx context.Context, repo *domain.Repository, realm string
 	if errors.As(err, &ue) {
 		err = ue.Err
 	}
-	logger.WithTraceContext(ctx, proxyLogger()).Warnw("upstream token request failed; retrying anonymously",
+	msg := "upstream token request failed; retrying anonymously"
+	if cloudMode(repo) {
+		msg = "upstream token request failed; no anonymous retry for a cloud-authenticated repository"
+	}
+	logger.WithTraceContext(ctx, proxyLogger()).Warnw(msg,
 		"repository", repoName, "realm_host", realmHost, "status", status,
 		"with_credentials", withCredentials, "error", err)
 }
@@ -292,6 +296,12 @@ func fetchDockerRegistryToken(ctx context.Context, repo *domain.Repository, clie
 // none yields a token the request is retried without any Authorization, which
 // is what a registry that serves the path anonymously needs, and one that
 // does not answers the client 401 again.
+//
+// A repository with remote_auth "gcp" follows the challenge differently
+// (fetchWithCloudBearer): its credential goes to the token realm only, every
+// request of the flow follows redirects under the strict token policy, and a
+// challenge that does not end in a Bearer request is ErrUpstreamAuth — no
+// anonymous token request, no repeat without Authorization.
 func fetchUpstreamWithDockerHubAuth(ctx context.Context, repo *domain.Repository, client *http.Client, method, upstreamURL, baseRemote string, hdr http.Header) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, upstreamURL, nil)
 	if err != nil {
@@ -303,11 +313,16 @@ func fetchUpstreamWithDockerHubAuth(ctx context.Context, repo *domain.Repository
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", "Nexspence/1.0 (proxy)")
 	}
-	if err := SetUpstreamAuth(req, repo); err != nil {
+	if err := setFirstHopAuth(req, repo); err != nil {
 		return nil, err
 	}
 
-	resp, err := client.Do(req)
+	cloud := cloudMode(repo)
+	first := client
+	if cloud {
+		first = tokenRedirectClient(client)
+	}
+	resp, err := first.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -319,6 +334,10 @@ func fetchUpstreamWithDockerHubAuth(ctx context.Context, repo *domain.Repository
 	hub := isDockerRegistryRemote(baseRemote)
 	if !hub && !ociBearerChallenge(repo, ok, realm) {
 		return resp, nil
+	}
+	if cloud {
+		drainAndClose(resp)
+		return fetchWithCloudBearer(ctx, repo, client, method, upstreamURL, baseRemote, hdr, bearerChallenge{realm, service, scope, hub})
 	}
 
 	upu, parseErr := url.Parse(upstreamURL)
@@ -377,6 +396,85 @@ func fetchUpstreamWithDockerHubAuth(ctx context.Context, repo *domain.Repository
 	}
 	req2.Header.Set("Authorization", "Bearer "+tok)
 	return client.Do(req2)
+}
+
+// setFirstHopAuth is SetUpstreamAuth for the first request of the token
+// flow. An OCI registry in cloud mode takes the cloud credential at its token
+// realm only, so its first request goes without it — after the same checks,
+// token included: a repository that may not authenticate sends nothing, not
+// even the request that would fetch the challenge.
+func setFirstHopAuth(req *http.Request, repo *domain.Repository) error {
+	if repo != nil && repo.Format.IsOCIRegistry() && cloudMode(repo) {
+		_, _, err := upstreamCredential(req, repo)
+		return err
+	}
+	return SetUpstreamAuth(req, repo)
+}
+
+// bearerChallenge is what a 401 asked for: the token realm, service and scope
+// as the registry sent them, and whether remote_url is Docker Hub.
+type bearerChallenge struct {
+	realm, service, scope string
+	hub                   bool
+}
+
+// fetchWithCloudBearer finishes the token flow for a cloud-authenticated
+// repository once the first request got a Bearer challenge. The realm gets
+// the cloud credential under SetUpstreamAuth's rules (only on remote_url's
+// host); a realm elsewhere is asked without it. Every exit that does not end
+// in the request with the Bearer token is ErrUpstreamAuth, with the reason
+// in the log: a realm that may not be asked, a challenge with no scope, a
+// realm that refuses or fails.
+func fetchWithCloudBearer(ctx context.Context, repo *domain.Repository, client *http.Client,
+	method, upstreamURL, baseRemote string, hdr http.Header, ch bearerChallenge,
+) (*http.Response, error) {
+	upu, err := url.Parse(upstreamURL)
+	if err != nil || httpsBaseBlocksHTTP(upu, baseRemote) {
+		return nil, refuseUpstreamAuth(ctx, repo, "the request is not on an https remote_url")
+	}
+	scope := ch.scope
+	if scope == "" {
+		scope = scopeFromRegistryV2URL(upu)
+	}
+	realm, service := ch.realm, ch.service
+	if ch.hub {
+		if realm == "" {
+			realm = "https://auth.docker.io/token"
+		}
+		if service == "" {
+			service = "registry.docker.io"
+		}
+	} else if !bearerRealmAllowed(realm, baseRemote) {
+		return nil, refuseUpstreamAuth(ctx, repo, "the token realm may not be asked (http under an https remote_url)")
+	}
+	if scope == "" {
+		return nil, refuseUpstreamAuth(ctx, repo, "the Bearer challenge has no scope and none follows from the path")
+	}
+	tok, err := fetchDockerRegistryToken(ctx, repo, client, realm, service, scope)
+	if errors.Is(err, ErrUpstreamAuth) {
+		return nil, err
+	}
+	if err != nil {
+		warnTokenFailure(ctx, repo, realm, err)
+		return nil, ErrUpstreamAuth
+	}
+	req, err := http.NewRequestWithContext(ctx, method, upstreamURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if hdr != nil {
+		req.Header = hdr.Clone()
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "Nexspence/1.0 (proxy)")
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	return tokenRedirectClient(client).Do(req)
+}
+
+func drainAndClose(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 }
 
 func redoUpstreamWithoutAuth(ctx context.Context, client *http.Client, method, upstreamURL string, hdr http.Header) (*http.Response, error) {

@@ -410,13 +410,13 @@ func upstreamCredential(req *http.Request, repo *domain.Repository) (user, passw
 	}
 	mode, ok := domain.RemoteAuthMode(repo.ProxyConfig)
 	if !ok {
-		return "", "", refuseUpstreamAuth(req, repo, "proxy_config.remote_auth is not a supported value")
+		return "", "", refuseUpstreamAuth(req.Context(), repo, "proxy_config.remote_auth is not a supported value")
 	}
 	var policy cloudauth.Policy
 	if mode == domain.RemoteAuthGCP {
 		policy = cloudauth.Current()
 		if reason := cloudGate(repo, policy); reason != "" {
-			return "", "", refuseUpstreamAuth(req, repo, reason)
+			return "", "", refuseUpstreamAuth(req.Context(), repo, reason)
 		}
 	}
 	if !credentialDestination(req, repo) {
@@ -436,7 +436,7 @@ func upstreamCredential(req *http.Request, repo *domain.Repository) (user, passw
 	}
 	token, err := cloudauth.Token(req.Context())
 	if err != nil {
-		return "", "", refuseUpstreamAuth(req, repo, "cloud credentials unavailable (cause logged by cloudauth)")
+		return "", "", refuseUpstreamAuth(req.Context(), repo, "cloud credentials unavailable (cause logged by cloudauth)")
 	}
 	return cloudTokenUser, token, nil
 }
@@ -477,11 +477,11 @@ func cloudGate(repo *domain.Repository, policy cloudauth.Policy) string {
 	return ""
 }
 
-// refuseUpstreamAuth logs why a request was not sent and returns the bare
-// sentinel. It names the repository and the rule, never the URL, a token or
-// remote_auth's value.
-func refuseUpstreamAuth(req *http.Request, repo *domain.Repository, reason string) error {
-	logger.WithTraceContext(req.Context(), proxyLogger()).Warnw("upstream request refused: cloud authentication",
+// refuseUpstreamAuth logs why a cloud-authenticated request stops here and
+// returns the bare sentinel. It names the repository and the rule, never the
+// URL, a token or remote_auth's value.
+func refuseUpstreamAuth(ctx context.Context, repo *domain.Repository, reason string) error {
+	logger.WithTraceContext(ctx, proxyLogger()).Warnw("upstream request refused: cloud authentication",
 		"repository", repo.Name, "reason", reason)
 	return ErrUpstreamAuth
 }
