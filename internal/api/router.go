@@ -23,6 +23,7 @@ import (
 	"github.com/nexspence-oss/nexspence/internal/api/handlers"
 	"github.com/nexspence-oss/nexspence/internal/auth"
 	"github.com/nexspence-oss/nexspence/internal/auth/loginguard"
+	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/config"
 	"github.com/nexspence-oss/nexspence/internal/distlock"
 	"github.com/nexspence-oss/nexspence/internal/domain"
@@ -227,6 +228,9 @@ func NewRouter(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, log 
 	tokenSvc := service.NewTokenService(userTokenRepo, userRepo)
 	webhookSvc := service.NewWebhookService(webhookRepo).WithLogger(log)
 	repoSvc.WithWebhooks(webhookSvc)
+	// remote_auth is checked against the policy installed at startup
+	// (outbound.cloud_auth), read on every create and update.
+	repoSvc.WithCloudAuth(cloudauth.Current)
 	cleanupSvc := service.NewCleanupService(cleanupRepo, repoRepo, assetRepo, blobRepo, localBlob, log)
 	cleanupSvc.WithLocker(locker)
 	// Resolve each asset's physical store so cleanup deletes blobs from S3 /

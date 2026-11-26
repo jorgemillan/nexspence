@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/domain"
 	"github.com/nexspence-oss/nexspence/internal/repository"
 	"github.com/nexspence-oss/nexspence/internal/storage"
@@ -44,6 +45,7 @@ type RepositoryService struct {
 	blobStore storage.BlobStore
 	policies  repository.CleanupPolicyRepo
 	webhooks  domain.WebhookDispatcher
+	cloudAuth func() cloudauth.Policy
 }
 
 // NewRepositoryService constructs a service for managing repositories and their blob stores.
@@ -59,6 +61,15 @@ func NewRepositoryService(
 // WithWebhooks attaches a dispatcher for repository lifecycle events and returns s.
 func (s *RepositoryService) WithWebhooks(d domain.WebhookDispatcher) *RepositoryService {
 	s.webhooks = d
+	return s
+}
+
+// WithCloudAuth attaches the source of the outbound cloud-auth policy that a
+// proxyConfig.remote_auth is validated against, and returns s. It is read on
+// every create and update, so a policy installed after startup applies at
+// once. Without it the provider counts as disabled.
+func (s *RepositoryService) WithCloudAuth(policy func() cloudauth.Policy) *RepositoryService {
+	s.cloudAuth = policy
 	return s
 }
 
@@ -121,6 +132,9 @@ func (s *RepositoryService) Create(ctx context.Context, r *domain.Repository) er
 			return err
 		}
 	}
+	if err := validateRemoteAuth(r, s.cloudAuthPolicy()); err != nil {
+		return err
+	}
 
 	if r.Type == domain.TypeGroup {
 		if err := s.validateGroupMembers(ctx, r); err != nil {
@@ -174,6 +188,14 @@ func (s *RepositoryService) Update(ctx context.Context, name string, updates *do
 	}
 
 	// Apply allowed updates
+	if updates.ProxyConfig != nil {
+		// Before anything else is applied, so a refused update leaves r as read.
+		pc, err := s.validatedProxyConfig(r, updates.ProxyConfig)
+		if err != nil {
+			return nil, err
+		}
+		r.ProxyConfig = pc
+	}
 	if updates.Online != r.Online {
 		r.Online = updates.Online
 	}
@@ -197,14 +219,6 @@ func (s *RepositoryService) Update(ctx context.Context, name string, updates *do
 	}
 	if updates.HTTPConfig != nil {
 		r.HTTPConfig = updates.HTTPConfig
-	}
-	if updates.ProxyConfig != nil {
-		r.ProxyConfig = mergeProxyConfig(r.ProxyConfig, updates.ProxyConfig)
-		if r.Type == domain.TypeProxy {
-			if err := validateRemoteURL(r.ProxyConfig); err != nil {
-				return nil, err
-			}
-		}
 	}
 	if updates.QuotaBytes != nil {
 		r.QuotaBytes = updates.QuotaBytes
@@ -280,6 +294,22 @@ func (s *RepositoryService) Update(ctx context.Context, name string, updates *do
 		})
 	}
 	return r, nil
+}
+
+// validatedProxyConfig merges an update's proxyConfig into r's and validates
+// the result on a copy, so r is never touched when the update is refused.
+func (s *RepositoryService) validatedProxyConfig(r *domain.Repository, updates map[string]any) (map[string]any, error) {
+	candidate := *r
+	candidate.ProxyConfig = mergeProxyConfig(r.ProxyConfig, updates)
+	if r.Type == domain.TypeProxy {
+		if err := validateRemoteURL(candidate.ProxyConfig); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateRemoteAuth(&candidate, s.cloudAuthPolicy()); err != nil {
+		return nil, err
+	}
+	return candidate.ProxyConfig, nil
 }
 
 // validateWritePolicy checks the write-policy keys of formatConfig (#539).
@@ -443,6 +473,59 @@ func validateRemoteURL(pc map[string]any) error {
 		return fmt.Errorf("%w: proxy_config.remote_url must be a non-empty string", ErrInvalidInput)
 	}
 	return nil
+}
+
+// cloudAuthPolicy returns the outbound cloud-auth policy in force, or the
+// zero Policy (provider disabled) when none is wired.
+func (s *RepositoryService) cloudAuthPolicy() cloudauth.Policy {
+	if s.cloudAuth == nil {
+		return cloudauth.Policy{}
+	}
+	return s.cloudAuth()
+}
+
+// validateRemoteAuth checks proxyConfig.remote_auth against the operator's
+// policy. Absent or "" is today's behavior and always passes. Otherwise the
+// value must be exactly "gcp", on a proxy, with the provider enabled, a
+// remote_url the provider's token may go to, and no Basic credentials left
+// over from the merge: a gcp proxy sends its token or nothing.
+func validateRemoteAuth(r *domain.Repository, policy cloudauth.Policy) error {
+	mode, ok := domain.RemoteAuthMode(r.ProxyConfig)
+	if ok && mode == "" {
+		return nil
+	}
+	if r.Type != domain.TypeProxy {
+		return fmt.Errorf("%w: proxyConfig.%s is only valid on proxy repositories", ErrInvalidInput, domain.RemoteAuthKey)
+	}
+	if !ok {
+		return fmt.Errorf("%w: proxyConfig.%s must be %q or absent", ErrInvalidInput, domain.RemoteAuthKey, domain.RemoteAuthGCP)
+	}
+	if !policy.Enabled {
+		return fmt.Errorf("%w: proxyConfig.%s %q requires outbound.cloud_auth.gcp.enabled=true in the server configuration",
+			ErrInvalidInput, domain.RemoteAuthKey, mode)
+	}
+	// Trimmed the way the proxy reads it when it sends the request.
+	remoteURL, _ := r.ProxyConfig["remote_url"].(string)
+	if err := policy.CheckRemoteURL(strings.TrimSpace(remoteURL)); err != nil {
+		return fmt.Errorf("%w: proxyConfig.remote_url is not allowed for %s %q: %s",
+			ErrInvalidInput, domain.RemoteAuthKey, mode, err.Error())
+	}
+	if hasProxyConfigValue(r.ProxyConfig, "remote_username") || hasProxyConfigValue(r.ProxyConfig, domain.RemotePasswordKey) {
+		return fmt.Errorf("%w: %s %q cannot be combined with remote_username or remote_password: "+
+			"send remote_password: \"\" and remove remote_username", ErrInvalidInput, domain.RemoteAuthKey, mode)
+	}
+	return nil
+}
+
+// hasProxyConfigValue reports whether pc carries key with anything but an
+// empty string or null.
+func hasProxyConfigValue(pc map[string]any, key string) bool {
+	v, ok := pc[key]
+	if !ok || v == nil {
+		return false
+	}
+	s, isString := v.(string)
+	return !isString || s != ""
 }
 
 // validateRepoQuotaAgainstStore rejects a repository quota that exceeds the
