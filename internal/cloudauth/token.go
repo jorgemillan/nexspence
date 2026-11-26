@@ -74,6 +74,9 @@ type provider struct {
 	negativeTTL  time.Duration
 	probeTimeout time.Duration
 	probeURL     string
+	// afterMiss, when set, runs after a cache miss and before joining the
+	// flight. Tests use it to hold a caller in that window.
+	afterMiss func()
 
 	group singleflight.Group
 
@@ -126,6 +129,9 @@ func (p *provider) token(ctx context.Context) (string, error) {
 	}
 	gen := p.gen
 	p.mu.Unlock()
+	if p.afterMiss != nil {
+		p.afterMiss()
+	}
 
 	ch := p.group.DoChan(fmt.Sprintf("%s\x00%s\x00%d", p.name, p.scope, gen), func() (any, error) {
 		return p.obtain(gen)
@@ -163,6 +169,16 @@ func (p *provider) markFailed(gen uint64) {
 // that arrives after fetchTimeout is dropped: the callers have already been
 // told the token is unavailable.
 func (p *provider) obtain(gen uint64) (any, error) {
+	// A caller that missed the cache may only join after the previous flight
+	// has ended and stored its answer: use that answer instead of fetching
+	// again.
+	if tok, found, err := p.storedAnswer(gen); found {
+		if err != nil {
+			return nil, err
+		}
+		return tok, nil
+	}
+
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), p.fetchTimeout)
 	defer cancel()
@@ -195,6 +211,25 @@ func (p *provider) obtain(gen uint64) (any, error) {
 	p.renewAt = renewTime(now, tok.Expiry)
 	p.failUntil = time.Time{}
 	return tok.AccessToken, nil
+}
+
+// storedAnswer reports what the cache holds for generation gen: a token that
+// is still valid, or ErrUnavailable while a failure is remembered. found is
+// false when a fetch is needed.
+func (p *provider) storedAnswer(gen uint64) (tok string, found bool, err error) {
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.gen != gen {
+		return "", false, nil
+	}
+	if p.tok != nil && now.Before(p.renewAt) {
+		return p.tok.AccessToken, true, nil
+	}
+	if now.Before(p.failUntil) {
+		return "", true, ErrUnavailable
+	}
+	return "", false, nil
 }
 
 // renewTime is when a token fetched at now should be replaced: renewMargin

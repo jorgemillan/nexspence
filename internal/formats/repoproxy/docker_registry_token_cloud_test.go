@@ -2,7 +2,6 @@ package repoproxy
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -444,29 +443,15 @@ func TestFetchUpstreamWithDockerHubAuth_Cloud_SharedClientDoesNotLeak(t *testing
 			}
 		case strings.HasPrefix(h.path, "/t52-gar/"):
 			cloudHops++
-			// Concurrent callers may see more than one token issued; each is
-			// the cloud credential.
-			if !isCloudCredential(h.auth) {
-				t.Errorf("t52-gar sent Authorization %q", h.auth)
+			// One token for every concurrent caller (CA4).
+			if h.auth != cloudCredential {
+				t.Errorf("t52-gar sent Authorization %q, want %q", h.auth, cloudCredential)
 			}
 		}
 	}
 	if cloudHops != 20 || anonHops != 20 {
 		t.Fatalf("hops: t52-gar=%d t52-anon=%d, want 20 each", cloudHops, anonHops)
 	}
-}
-
-// isCloudCredential reports Basic "oauth2accesstoken:t52-tok-<n>".
-func isCloudCredential(auth string) bool {
-	raw, ok := strings.CutPrefix(auth, "Basic ")
-	if !ok {
-		return false
-	}
-	dec, err := base64.StdEncoding.DecodeString(raw)
-	if err != nil {
-		return false
-	}
-	return strings.HasPrefix(string(dec), "oauth2accesstoken:t52-tok-")
 }
 
 func TestWarnTokenFailure_Message(t *testing.T) {

@@ -219,6 +219,125 @@ func TestToken_ShortLivedTokenIsStillReused(t *testing.T) {
 	require.Equal(t, "t52-tok-2", tok)
 }
 
+// holdFirstMiss stops the first caller that misses the cache before it joins
+// the flight, and lets it go when release is closed. Later callers pass.
+func holdFirstMiss(p *provider) (inWindow <-chan struct{}, release chan<- struct{}) {
+	in := make(chan struct{})
+	rel := make(chan struct{})
+	var once sync.Once
+	p.afterMiss = func() {
+		first := false
+		once.Do(func() { first = true })
+		if first {
+			close(in)
+			<-rel
+		}
+	}
+	return in, rel
+}
+
+type tokenResult struct {
+	tok string
+	err error
+}
+
+// clockSource issues t52-tok-<n>, valid for an hour on clock, or fails with
+// errCountingSource when fail is set.
+func clockSource(clock *fakeClock, calls *atomic.Int32, fail bool) fetchFunc {
+	return func(context.Context) (*oauth2.Token, error) {
+		n := calls.Add(1)
+		if fail {
+			return nil, errCountingSource
+		}
+		return &oauth2.Token{AccessToken: fmt.Sprintf("t52-tok-%d", n), Expiry: clock.Now().Add(time.Hour)}, nil
+	}
+}
+
+// CA4: a caller that saw an empty cache, and joins the flight only after
+// another caller's fetch has finished and stored its token, gets that token
+// without a second fetch.
+func TestToken_FlightEndsBeforeJoin_NoSecondFetch(t *testing.T) {
+	p, clock := newTestProvider(t)
+	var calls atomic.Int32
+	p.override = clockSource(clock, &calls, false)
+	inWindow, release := holdFirstMiss(p)
+
+	late := make(chan tokenResult, 1)
+	go func() {
+		tok, err := p.token(context.Background())
+		late <- tokenResult{tok, err}
+	}()
+	<-inWindow
+
+	tok, err := p.token(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "t52-tok-1", tok)
+
+	close(release)
+	got := <-late
+	require.NoError(t, got.err)
+	require.Equal(t, "t52-tok-1", got.tok)
+	require.Equal(t, int32(1), calls.Load(), "one fetch: the late caller shares the stored token")
+}
+
+// The same window when that fetch failed: the late caller is answered from
+// the negative cache, without asking the source again.
+func TestToken_FlightFailsBeforeJoin_NoSecondFetch(t *testing.T) {
+	p, clock := newTestProvider(t)
+	var calls atomic.Int32
+	p.override = clockSource(clock, &calls, true)
+	inWindow, release := holdFirstMiss(p)
+
+	late := make(chan tokenResult, 1)
+	go func() {
+		tok, err := p.token(context.Background())
+		late <- tokenResult{tok, err}
+	}()
+	<-inWindow
+
+	_, err := p.token(context.Background())
+	require.ErrorIs(t, err, ErrUnavailable)
+
+	close(release)
+	got := <-late
+	require.ErrorIs(t, got.err, ErrUnavailable)
+	require.Empty(t, got.tok)
+	require.Equal(t, int32(1), calls.Load(), "one fetch: the late caller sees the negative cache")
+}
+
+// A caller held in the window across a reset joins with the old generation:
+// what the new generation stored is not its answer, and its own fetch never
+// reaches the cache.
+func TestToken_ResetWhileInWindow_OldFlightDropped(t *testing.T) {
+	p, clock := newTestProvider(t)
+	var calls atomic.Int32
+	p.override = clockSource(clock, &calls, false)
+	inWindow, release := holdFirstMiss(p)
+
+	late := make(chan tokenResult, 1)
+	go func() {
+		tok, err := p.token(context.Background())
+		late <- tokenResult{tok, err}
+	}()
+	<-inWindow
+
+	p.mu.Lock()
+	p.resetLocked()
+	p.mu.Unlock()
+	tok, err := p.token(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "t52-tok-1", tok)
+
+	close(release)
+	got := <-late
+	require.ErrorIs(t, got.err, ErrUnavailable)
+	require.Equal(t, int32(2), calls.Load(), "the old generation fetched on its own")
+
+	tok, err = p.token(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "t52-tok-1", tok, "the old generation's token never replaced the cached one")
+}
+
 func TestToken_HangingSource_TimesOutWithSingleFlight(t *testing.T) {
 	m, srv := newFakeMetadata(t)
 	useMetadata(t, srv)
