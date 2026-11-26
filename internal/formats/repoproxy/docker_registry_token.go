@@ -233,7 +233,9 @@ func fetchDockerRegistryToken(ctx context.Context, repo *domain.Repository, clie
 		return "", err
 	}
 	req.Header.Set("User-Agent", "Nexspence/1.0 (docker-proxy)")
-	SetUpstreamAuth(req, repo)
+	if err := SetUpstreamAuth(req, repo); err != nil {
+		return "", err
+	}
 
 	resp, err := tokenRedirectClient(client).Do(req)
 	if err != nil {
@@ -301,7 +303,9 @@ func fetchUpstreamWithDockerHubAuth(ctx context.Context, repo *domain.Repository
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", "Nexspence/1.0 (proxy)")
 	}
-	SetUpstreamAuth(req, repo)
+	if err := SetUpstreamAuth(req, repo); err != nil {
+		return nil, err
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {

@@ -2,6 +2,7 @@ package repoproxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,10 +12,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http/httpproxy"
 	xproxy "golang.org/x/net/proxy"
 
+	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/domain"
+	"github.com/nexspence-oss/nexspence/internal/logger"
 	"github.com/nexspence-oss/nexspence/internal/netguard"
 )
 
@@ -363,27 +367,157 @@ func hostPort(raw string) (string, error) {
 // trusted base that is itself https does not authorize an http request to
 // that host. An index can list the same host over http; Basic there is
 // cleartext. A remote_url that is already http still sends credentials.
-func SetUpstreamAuth(req *http.Request, repo *domain.Repository) {
-	if req == nil || repo == nil || req.Header.Get("Authorization") != "" {
-		return
+//
+// A repository with proxy_config.remote_auth "gcp" sends a Google access
+// token from the process's Application Default Credentials instead, as Basic
+// "oauth2accesstoken:<token>", under the same rules and only to a host in
+// outbound.cloud_auth.gcp.allowed_hosts. Before any of those rules, the
+// repository itself must qualify: remote_auth exactly "gcp" or absent, the
+// provider enabled, remote_url allowed. When it does not, or the token cannot
+// be had, the error is ErrUpstreamAuth and the request must not be sent — to
+// any host. The reason goes to the log; the error carries none of it.
+func SetUpstreamAuth(req *http.Request, repo *domain.Repository) error {
+	user, password, err := upstreamCredential(req, repo)
+	if err != nil {
+		return err
+	}
+	if user != "" {
+		req.SetBasicAuth(user, password)
+	}
+	return nil
+}
+
+// UpstreamAuthFailedMessage is the whole of what a client is told when a
+// cloud-authenticated proxy could not authenticate to its upstream.
+const UpstreamAuthFailedMessage = "upstream authentication failed"
+
+// ErrUpstreamAuth means the request was not sent: the repository may not use
+// its cloud credential, or the credential could not be obtained. It never
+// wraps the cause, so a route that prints err.Error() prints the fixed
+// message and nothing from the token source.
+var ErrUpstreamAuth = errors.New(UpstreamAuthFailedMessage)
+
+// cloudTokenUser is the user name Google registries take an access token with.
+const cloudTokenUser = "oauth2accesstoken"
+
+// upstreamCredential decides what SetUpstreamAuth attaches to req, in this
+// order: the repository's cloud gate, the destination rules every credential
+// obeys, then the stored Basic pair or, in cloud mode, the request host's own
+// check against allowed_hosts and the token. An empty user means nothing.
+func upstreamCredential(req *http.Request, repo *domain.Repository) (user, password string, err error) {
+	if req == nil || repo == nil {
+		return "", "", nil
+	}
+	mode, ok := domain.RemoteAuthMode(repo.ProxyConfig)
+	if !ok {
+		return "", "", refuseUpstreamAuth(req, repo, "proxy_config.remote_auth is not a supported value")
+	}
+	var policy cloudauth.Policy
+	if mode == domain.RemoteAuthGCP {
+		policy = cloudauth.Current()
+		if reason := cloudGate(repo, policy); reason != "" {
+			return "", "", refuseUpstreamAuth(req, repo, reason)
+		}
+	}
+	if !credentialDestination(req, repo) {
+		return "", "", nil
+	}
+	if mode == "" {
+		user := cfgString(repo.ProxyConfig, "remote_username")
+		if user == "" {
+			return "", "", nil
+		}
+		return user, cfgString(repo.ProxyConfig, domain.RemotePasswordKey), nil
+	}
+	// A trusted base (Cargo "dl") came from the upstream: its host is held to
+	// the list like remote_url's.
+	if !policy.AllowsRequest(req.URL) {
+		return "", "", nil
+	}
+	token, err := cloudauth.Token(req.Context())
+	if err != nil {
+		return "", "", refuseUpstreamAuth(req, repo, "cloud credentials unavailable (cause logged by cloudauth)")
+	}
+	return cloudTokenUser, token, nil
+}
+
+// credentialDestination applies the rules every upstream credential obeys:
+// a request that already carries Authorization keeps it, an https remote_url
+// never sends one over http, and only remote_url's host or a trusted base
+// receives one.
+func credentialDestination(req *http.Request, repo *domain.Repository) bool {
+	if req.Header.Get("Authorization") != "" {
+		return false
 	}
 	remote, err := RemoteURL(repo)
 	if err != nil {
-		return
+		return false
 	}
 	// Operator configured TLS: never put the password on a cleartext hop,
 	// including a Cargo config.json "dl" that is itself http.
 	if httpsBaseBlocksHTTP(req.URL, remote) {
-		return
+		return false
 	}
-	if !requestHostMatchesAny(req.URL, authBasesFor(req, remote)...) {
-		return
+	return requestHostMatchesAny(req.URL, authBasesFor(req, remote)...)
+}
+
+// cloudGate reports why a remote_auth "gcp" repository may not use the
+// server's Google identity at all, or "" when it may.
+func cloudGate(repo *domain.Repository, policy cloudauth.Policy) string {
+	if !policy.Enabled {
+		return "outbound.cloud_auth.gcp.enabled is false"
 	}
-	user := cfgString(repo.ProxyConfig, "remote_username")
-	if user == "" {
-		return
+	remote, err := RemoteURL(repo)
+	if err != nil {
+		return "proxy_config.remote_url is missing or not a string"
 	}
-	req.SetBasicAuth(user, cfgString(repo.ProxyConfig, domain.RemotePasswordKey))
+	if err := policy.CheckRemoteURL(remote); err != nil {
+		return "proxy_config.remote_url is not allowed: " + err.Error()
+	}
+	return ""
+}
+
+// refuseUpstreamAuth logs why a request was not sent and returns the bare
+// sentinel. It names the repository and the rule, never the URL, a token or
+// remote_auth's value.
+func refuseUpstreamAuth(req *http.Request, repo *domain.Repository, reason string) error {
+	logger.WithTraceContext(req.Context(), proxyLogger()).Warnw("upstream request refused: cloud authentication",
+		"repository", repo.Name, "reason", reason)
+	return ErrUpstreamAuth
+}
+
+// cloudMode reports whether repo asks for a cloud credential: any
+// remote_auth other than absent or "". An invalid value counts, so whatever
+// looks at it errs on the strict side; SetUpstreamAuth refuses it anyway.
+func cloudMode(repo *domain.Repository) bool {
+	if repo == nil {
+		return false
+	}
+	mode, ok := domain.RemoteAuthMode(repo.ProxyConfig)
+	return !ok || mode != ""
+}
+
+// DoUpstream sends req, a request a format handler built for repo's upstream,
+// with the repository's credentials (SetUpstreamAuth) on its client
+// (ClientFor). A cloud-authenticated repository follows redirects under the
+// strict policy of the token flow: Authorization is dropped on a hop to
+// another host, a subdomain, another port or http, and never comes back. On
+// ErrUpstreamAuth nothing was sent; answer it with RespondUpstreamAuthFailed.
+func DoUpstream(req *http.Request, repo *domain.Repository) (*http.Response, error) {
+	if err := SetUpstreamAuth(req, repo); err != nil {
+		return nil, err
+	}
+	client := ClientFor(repo)
+	if cloudMode(repo) {
+		client = tokenRedirectClient(client)
+	}
+	return client.Do(req)
+}
+
+// RespondUpstreamAuthFailed answers a request whose upstream fetch failed
+// with ErrUpstreamAuth: 502 and the fixed message, nothing else.
+func RespondUpstreamAuthFailed(c *gin.Context) {
+	c.JSON(http.StatusBadGateway, gin.H{"error": UpstreamAuthFailedMessage})
 }
 
 type trustedAuthBasesKey struct{}
