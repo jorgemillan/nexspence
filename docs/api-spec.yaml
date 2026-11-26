@@ -149,6 +149,33 @@ components:
                 while the image's latest scan has a finding at or above this severity
                 (malicious ranks above critical; unknown/negligible never block). A hosted
                 repository also refuses an image with no finished scan. Empty or absent = off (#641).
+        proxyConfig:
+          type: object
+          description: >-
+            Proxy only: the upstream and how to reach it. Replaced as a whole on update,
+            except that an omitted remote_password keeps the stored one and an empty
+            string clears it; omitting remote_auth removes it.
+          properties:
+            remote_url: { type: string, example: "https://europe-west1-docker.pkg.dev/my-project/my-repo" }
+            remote_username: { type: string, description: "HTTP Basic user sent to the upstream." }
+            remote_password:
+              type: string
+              writeOnly: true
+              description: HTTP Basic password sent to the upstream. Never returned.
+            remote_password_set:
+              type: boolean
+              readOnly: true
+              description: True when a remote_password is stored. Ignored on input.
+            remote_auth:
+              type: string
+              enum: [gcp]
+              description: >-
+                Authenticate to the upstream with the server's Google Application Default
+                Credentials (Basic "oauth2accesstoken" and an access token) instead of
+                remote_username/remote_password, which must then be absent. Requires
+                outbound.cloud_auth.gcp.enabled and a remote_url host listed in
+                outbound.cloud_auth.gcp.allowed_hosts; otherwise the request is refused
+                with 400. Absent or "" keeps HTTP Basic.
 
     Component:
       type: object
