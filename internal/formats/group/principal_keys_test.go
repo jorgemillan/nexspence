@@ -40,7 +40,11 @@ import (
 // "audit_source" records which login channel established the session, for the
 // audit trail. The SSO handlers set it on the callback response only — it
 // never rides a repository request — and no member handler reads it.
-var nonPrincipalAuthKeys = map[string]bool{"audit_source": true}
+//
+// "audit_repo" carries the repository name, remote_auth and upstream host for
+// the audit event of a repository create or update (REST API only); format
+// handlers, and so group members, never see or read it.
+var nonPrincipalAuthKeys = map[string]bool{"audit_source": true, "audit_repo": true}
 
 // TestPrincipalKeys_CoverEveryKeyTheAuthLayerSets pins the group's copy list
 // against the auth layer's own: every key the auth layer sets that is part of
