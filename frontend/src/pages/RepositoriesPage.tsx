@@ -12,6 +12,8 @@ import { HoloButton, HoloInput, HoloPill, HoloModal, Wizard } from '@/components
 import { Truncated } from '@/components/Truncated'
 import { tint } from '@/theme/color'
 import { SetMeUpDialog } from '@/components/SetMeUpDialog'
+import { GcpAnonymousWarning, UpstreamAuthFields } from '@/components/UpstreamAuthFields'
+import { applyUpstreamAuth, readUpstreamAuthMode, type UpstreamAuthMode } from '@/components/upstreamAuth'
 
 interface Repository {
   id: string
@@ -884,6 +886,7 @@ function CreateRepoModal({ serverProxy, onClose, onCreated }: {
     httpProxy: '', httpsProxy: '', socks5Proxy: '', noProxy: '',
     proxyUsername: '', proxyPassword: '',
     remoteUsername: '', remotePassword: '',
+    upstreamAuth: 'none' as UpstreamAuthMode,
     minPackageAgeDays: '',
     memberNames: [] as string[],
     cleanupPolicyIds: [] as string[],
@@ -962,7 +965,7 @@ function CreateRepoModal({ serverProxy, onClose, onCreated }: {
         if (form.proxyPassword) proxyConfig.proxy_password = form.proxyPassword
         if (form.remoteUsername.trim()) proxyConfig.remote_username = form.remoteUsername.trim()
         if (form.remotePassword) proxyConfig.remote_password = form.remotePassword
-        body.proxyConfig = proxyConfig
+        body.proxyConfig = applyUpstreamAuth(proxyConfig, form.upstreamAuth, false)
       }
       if (form.type === 'group') body.formatConfig = { member_names: form.memberNames }
       if (form.type === 'hosted') {
@@ -1084,12 +1087,13 @@ function CreateRepoModal({ serverProxy, onClose, onCreated }: {
         </div>
       )}
       {form.type === 'proxy' && (
-        <details className={styles.formRow}>
-          <summary style={{ cursor: 'pointer', ...LABEL_STYLE }}>Upstream authentication (optional)</summary>
-          <span className={styles.hint}>
-            HTTP Basic credentials sent to the remote registry itself, for private
-            upstreams that require authentication to download.
-          </span>
+        <UpstreamAuthFields
+          mode={form.upstreamAuth}
+          onModeChange={m => setField('upstreamAuth', m)}
+          rowClassName={styles.formRow}
+          hintClassName={styles.hint}
+          labelStyle={LABEL_STYLE}
+        >
           <div className={styles.formRow}>
             <label style={LABEL_STYLE}>Username</label>
             <HoloInput
@@ -1107,7 +1111,7 @@ function CreateRepoModal({ serverProxy, onClose, onCreated }: {
               placeholder="Optional"
             />
           </div>
-        </details>
+        </UpstreamAuthFields>
       )}
       {form.type === 'proxy' && (
         <details className={styles.formRow}>
@@ -1290,6 +1294,9 @@ function CreateRepoModal({ serverProxy, onClose, onCreated }: {
           Allow unauthenticated read access
         </label>
         <span className={styles.hint}>When disabled, only users with an assigned role can read this repository.</span>
+        {form.type === 'proxy' && (
+          <GcpAnonymousWarning mode={form.upstreamAuth} allowAnonymous={form.allowAnonymous} className={styles.hint} />
+        )}
       </div>
     </div>
   )
@@ -1379,6 +1386,7 @@ function EditRepoModal({
   const [remotePassword, setRemotePassword] = useState('')
   const [clearRemotePassword, setClearRemotePassword] = useState(false)
   const hasStoredRemotePassword = repo.proxyConfig?.['remote_password_set'] === true
+  const [upstreamAuth, setUpstreamAuth] = useState<UpstreamAuthMode>(readUpstreamAuthMode(repo.proxyConfig))
   const [memberNames, setMemberNames] = useState<string[]>(groupMemberNames(repo))
   const [writePolicy, setWritePolicy] = useState<WritePolicy>(readWritePolicy(repo.formatConfig))
   const [allowRedeployLatest, setAllowRedeployLatest] = useState(repo.formatConfig?.['allow_redeploy_latest'] === true)
@@ -1534,7 +1542,8 @@ function EditRepoModal({
         const ageDays = parseFloat(minAgeDays)
         if (!isNaN(ageDays) && ageDays > 0) proxyConfig.minimum_package_age = Math.round(ageDays * 86400)
         else delete proxyConfig.minimum_package_age
-        updateBody.proxyConfig = proxyConfig
+        // remote_auth follows the selected mode; leaving Basic clears its credentials.
+        updateBody.proxyConfig = applyUpstreamAuth(proxyConfig, upstreamAuth, hasStoredRemotePassword)
       }
       await nexusApi.updateRepository(repo.format, repo.type, repo.name, updateBody)
       onSaved()
@@ -1585,6 +1594,9 @@ function EditRepoModal({
             Allow unauthenticated read access
           </label>
           <span className={styles.hint}>When disabled, only users with an assigned role can read this repository.</span>
+          {repo.type === 'proxy' && (
+            <GcpAnonymousWarning mode={upstreamAuth} allowAnonymous={allowAnonymous} className={styles.hint} />
+          )}
         </div>
         <div className={styles.formRow}>
           <label style={LABEL_STYLE}>Description</label>
@@ -1640,12 +1652,13 @@ function EditRepoModal({
           </div>
         )}
         {repo.type === 'proxy' && (
-          <details className={styles.formRow}>
-            <summary style={{ cursor: 'pointer', ...LABEL_STYLE }}>Upstream authentication (optional)</summary>
-            <span className={styles.hint}>
-              HTTP Basic credentials sent to the remote registry itself, for private
-              upstreams that require authentication to download.
-            </span>
+          <UpstreamAuthFields
+            mode={upstreamAuth}
+            onModeChange={setUpstreamAuth}
+            rowClassName={styles.formRow}
+            hintClassName={styles.hint}
+            labelStyle={LABEL_STYLE}
+          >
             <div className={styles.formRow}>
               <label style={LABEL_STYLE}>Username</label>
               <HoloInput
@@ -1679,7 +1692,7 @@ function EditRepoModal({
                   : 'No upstream password stored for this repository.'}
               </span>
             </div>
-          </details>
+          </UpstreamAuthFields>
         )}
         {repo.type === 'proxy' && (
           <details className={styles.formRow}>

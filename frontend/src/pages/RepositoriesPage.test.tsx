@@ -961,7 +961,7 @@ describe('RepositoriesPage', () => {
     renderWithProviders(<RepositoriesPage />)
     await openSettingsFor('npm-proxy')
     await user.click(screen.getByText(/Outbound proxy/))
-    await user.type(screen.getAllByPlaceholderText('Leave blank to keep current')[1], 'n3w')
+    await user.type(screen.getAllByPlaceholderText('Leave blank to keep current')[0], 'n3w')
     const form = document.querySelector('form') as HTMLFormElement
     fireEvent.click(within(form).getByRole('button', { name: /^Save$/ }))
     await waitFor(() => expect(put).toBeTruthy())
@@ -982,7 +982,10 @@ describe('RepositoriesPage', () => {
     )
     renderWithProviders(<RepositoriesPage />)
     await openSettingsFor('npm-proxy')
-    await user.click(screen.getByText(/Upstream authentication/))
+    await user.click(screen.getByText('Upstream authentication (optional)'))
+    const upstreamAuth = screen.getByText('Upstream authentication (optional)').closest('details') as HTMLElement
+    await user.click(await within(upstreamAuth).findByRole('button', { name: 'None' }))
+    await user.click(await screen.findByRole('option', { name: 'Username and password' }))
     // The upstream-auth password is the first "Leave blank to keep current"
     // input; the outbound-proxy password is the second.
     await user.type(screen.getAllByPlaceholderText('Leave blank to keep current')[0], 'up5tream')
