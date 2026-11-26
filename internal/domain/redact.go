@@ -124,3 +124,38 @@ func RedactedRepositories(list []Repository) []Repository {
 	}
 	return out
 }
+
+const (
+	// RemoteAuthKey is the proxyConfig entry that picks how a proxy
+	// authenticates to its upstream. Absent or "" keeps HTTP Basic from
+	// remote_username/remote_password. It names a mode, never a secret, so
+	// responses show it as stored.
+	RemoteAuthKey = "remote_auth"
+	// RemoteAuthGCP sends a Google access token from the process's Application
+	// Default Credentials as Basic "oauth2accesstoken:<token>".
+	RemoteAuthGCP = "gcp"
+)
+
+// RemoteAuthMode reads proxyConfig.remote_auth exactly as stored: no trimming,
+// no case folding, no conversion. Absent or "" is ("", true), the Basic
+// behavior of today. "gcp" is the only other value accepted. Anything else —
+// another string, null, a number, a bool, an object — is ("", false): the
+// caller refuses to save it and, if one arrives some other way (restore,
+// import, SQL), sends nothing upstream.
+func RemoteAuthMode(pc map[string]any) (mode string, ok bool) {
+	raw, present := pc[RemoteAuthKey]
+	if !present {
+		return "", true
+	}
+	s, isString := raw.(string)
+	if !isString {
+		return "", false
+	}
+	switch s {
+	case "":
+		return "", true
+	case RemoteAuthGCP:
+		return RemoteAuthGCP, true
+	}
+	return "", false
+}

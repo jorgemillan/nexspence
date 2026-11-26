@@ -205,3 +205,58 @@ func TestRedactedBlobStore_StripsAzureCredentials(t *testing.T) {
 		t.Error("non-secret fields must survive redaction")
 	}
 }
+
+func TestRemoteAuthMode(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		pc       map[string]any
+		wantMode string
+		wantOK   bool
+	}{
+		{"nil proxyConfig", nil, "", true},
+		{"absent", map[string]any{"remote_url": "https://x.pkg.dev"}, "", true},
+		{"empty string", map[string]any{RemoteAuthKey: ""}, "", true},
+		{"gcp", map[string]any{RemoteAuthKey: "gcp"}, RemoteAuthGCP, true},
+		{"upper case", map[string]any{RemoteAuthKey: "GCP"}, "", false},
+		{"padded", map[string]any{RemoteAuthKey: " gcp "}, "", false},
+		{"aws", map[string]any{RemoteAuthKey: "aws"}, "", false},
+		{"azure", map[string]any{RemoteAuthKey: "azure"}, "", false},
+		{"basic", map[string]any{RemoteAuthKey: "basic"}, "", false},
+		{"foo", map[string]any{RemoteAuthKey: "foo"}, "", false},
+		{"null", map[string]any{RemoteAuthKey: nil}, "", false},
+		{"false", map[string]any{RemoteAuthKey: false}, "", false},
+		{"json number", map[string]any{RemoteAuthKey: float64(1)}, "", false},
+		{"int", map[string]any{RemoteAuthKey: 1}, "", false},
+		{"object", map[string]any{RemoteAuthKey: map[string]any{}}, "", false},
+		{"list", map[string]any{RemoteAuthKey: []any{"gcp"}}, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			mode, ok := RemoteAuthMode(tt.pc)
+			require.Equal(t, tt.wantMode, mode)
+			require.Equal(t, tt.wantOK, ok)
+		})
+	}
+}
+
+func TestRedactedRepository_KeepsRemoteAuth(t *testing.T) {
+	t.Parallel()
+	r := Repository{
+		Name: "gar-proxy",
+		ProxyConfig: map[string]any{
+			"remote_url":     "https://europe-west1-docker.pkg.dev/p/r",
+			RemoteAuthKey:    RemoteAuthGCP,
+			"proxy_password": "s3cret",
+		},
+	}
+
+	got := RedactedRepository(r)
+
+	require.Equal(t, RemoteAuthGCP, got.ProxyConfig[RemoteAuthKey], "remote_auth is not a secret")
+	require.NotContains(t, got.ProxyConfig, RemoteAuthKey+"_set")
+	require.NotContains(t, got.ProxyConfig, RemotePasswordSetKey)
+	require.Equal(t, true, got.ProxyConfig[ProxyPasswordSetKey])
+	require.Len(t, got.ProxyConfig, 3)
+}
