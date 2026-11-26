@@ -511,7 +511,7 @@ func DoUpstream(req *http.Request, repo *domain.Repository) (*http.Response, err
 	if cloudMode(repo) {
 		client = tokenRedirectClient(client)
 	}
-	return client.Do(req)
+	return client.Do(req) //nolint:gosec // G704: the format handler builds req from the validated remote_url, and ClientFor's client dials through netguard
 }
 
 // RespondUpstreamAuthFailed answers a request whose upstream fetch failed
