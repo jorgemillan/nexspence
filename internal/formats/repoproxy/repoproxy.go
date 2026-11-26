@@ -511,6 +511,24 @@ type ServeOptions struct {
 	// The cached copy keeps the upstream's media type; the override applies to
 	// the response only.
 	ContentType string
+	// WriteUpstreamAuthError, when set, writes the answer to a request whose
+	// upstream fetch failed with ErrUpstreamAuth — a cloud-authenticated
+	// repository that could not authenticate — for routes with their own error
+	// shape (the Docker error envelope on /v2/). It must answer 502 with the
+	// fixed UpstreamAuthFailedMessage and nothing more. nil writes
+	// RespondUpstreamAuthFailed's JSON. Requests waiting on the same fill are
+	// answered through it too.
+	WriteUpstreamAuthError func(c *gin.Context)
+}
+
+// writeUpstreamAuthError answers a request whose fetch failed with
+// ErrUpstreamAuth, in the route's own shape when it has one.
+func (o ServeOptions) writeUpstreamAuthError(c *gin.Context) {
+	if o.WriteUpstreamAuthError != nil {
+		o.WriteUpstreamAuthError(c)
+		return
+	}
+	RespondUpstreamAuthFailed(c)
 }
 
 // rewriteFor returns the rewrite to apply to a body of the given content
@@ -582,6 +600,12 @@ func ServeGETWithOptions(c *gin.Context, d formats.Deps, repo *domain.Repository
 		}
 
 		if attempt > 0 {
+			// The owner could not authenticate: the same answer, body
+			// included, and no fill of our own.
+			if joined != nil && errors.Is(joined.outcome.err, ErrUpstreamAuth) {
+				opts.writeUpstreamAuthError(c)
+				return nil
+			}
 			if joined != nil && joined.outcome.status >= 400 && joined.outcome.status <= 599 {
 				c.Status(joined.outcome.status)
 				c.Writer.WriteHeaderNow()
@@ -662,6 +686,12 @@ func fetchAndCache(c *gin.Context, d formats.Deps, repo *domain.Repository,
 	}
 
 	resp, err := fetchWithFallback(ctx, repo, upstreamMethod, upstream, baseRemote, upHdr, opts)
+	if errors.Is(err, ErrUpstreamAuth) {
+		release(outcome{status: http.StatusBadGateway, err: ErrUpstreamAuth})
+		DispatchProxyError(d, repo.Name, repoRelativePath, upstream, err)
+		opts.writeUpstreamAuthError(c)
+		return nil
+	}
 	if err != nil {
 		release(outcome{err: err})
 		DispatchProxyError(d, repo.Name, repoRelativePath, upstream, err)
@@ -746,12 +776,15 @@ func UpstreamMissesName(status int) bool {
 // the request: a fallback that fails leaves the primary answer untouched, with
 // its body intact. The caller is told through opts.OnFallbackUsed, so it can
 // remember the mapping and skip the failed primary path next time.
+//
+// A cloud-authenticated repository never tries the fallback: it is one more
+// request with the credential, to a path the client did not ask for.
 func fetchWithFallback(ctx context.Context, repo *domain.Repository, method, upstreamURL, baseRemote string, hdr http.Header, opts ServeOptions) (*http.Response, error) {
 	resp, err := fetchUpstreamWithDockerHubAuth(ctx, repo, ClientFor(repo), method, upstreamURL, baseRemote, hdr)
 	if err != nil {
 		return nil, err
 	}
-	if opts.FallbackUpstreamPath == "" || !upstreamMissesName(resp.StatusCode) {
+	if opts.FallbackUpstreamPath == "" || !upstreamMissesName(resp.StatusCode) || cloudMode(repo) {
 		return resp, nil
 	}
 	alt, ok := tryFallbackUpstream(ctx, repo, method, baseRemote, opts.FallbackUpstreamPath, hdr)
@@ -1253,9 +1286,17 @@ func storeOriginal(ctx context.Context, c *gin.Context, d formats.Deps, repo *do
 // upstream argument, which carries the full URL actually requested. Every caller
 // must pass the same side, or the payload's "path" key would mean one thing per
 // caller and be unreadable to whoever consumes the webhook.
+//
+// A cause that is ErrUpstreamAuth is reported as UpstreamAuthFailedMessage
+// alone, whatever wraps it: a cloud credential failure says nothing more to
+// the webhook than to the client.
 func DispatchProxyError(d formats.Deps, repoName, path, upstream string, cause error) {
 	if d.Webhooks == nil {
 		return
+	}
+	msg := cause.Error()
+	if errors.Is(cause, ErrUpstreamAuth) {
+		msg = UpstreamAuthFailedMessage
 	}
 	d.Webhooks.Dispatch(domain.WebhookPayload{
 		Event:      domain.EventProxyError,
@@ -1264,7 +1305,7 @@ func DispatchProxyError(d formats.Deps, repoName, path, upstream string, cause e
 		Asset: map[string]any{
 			"path":     path,
 			"upstream": upstream,
-			"error":    cause.Error(),
+			"error":    msg,
 		},
 	})
 }
