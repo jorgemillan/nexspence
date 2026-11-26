@@ -24,6 +24,7 @@ package helm
 // table was taken is young by definition), served and logged otherwise.
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -122,6 +123,10 @@ func (h *Handler) chartAgeAllowed(c *gin.Context, repo *domain.Repository, reqPa
 	}
 	table, err := h.chartTable(c.Request.Context(), repo, remoteBase, true)
 	if err != nil {
+		if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+			repoproxy.RespondUpstreamAuthFailed(c)
+			return false
+		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return false
 	}

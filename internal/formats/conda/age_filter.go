@@ -34,6 +34,7 @@ package conda
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -458,6 +459,10 @@ func (h *Handler) packageAgeAllowed(c *gin.Context, repo *domain.Repository, p, 
 	}
 	t, err := h.subdirAgeTable(c.Request.Context(), repo, remoteBase, platform)
 	if err != nil {
+		if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+			repoproxy.RespondUpstreamAuthFailed(c)
+			return false
+		}
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return false
 	}

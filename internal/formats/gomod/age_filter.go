@@ -17,6 +17,7 @@ package gomod
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -237,7 +238,7 @@ func (h *Handler) serveLatestByAge(c *gin.Context, repo *domain.Repository, modP
 
 	latestBody, latestFound, err := fetchSmall(ctx, repo, modPrefix+"/@latest", maxInfoBytes)
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		respondLookupFailed(c, err)
 		return
 	}
 	latestDoc, latestT, latestDated := infoTime(latestBody)
@@ -248,7 +249,7 @@ func (h *Handler) serveLatestByAge(c *gin.Context, repo *domain.Repository, modP
 
 	listBody, _, err := fetchSmall(ctx, repo, modPrefix+"/@v/list", maxListBytes)
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		respondLookupFailed(c, err)
 		return
 	}
 	versions := splitList(listBody)
@@ -283,6 +284,17 @@ func (h *Handler) serveLatestByAge(c *gin.Context, repo *domain.Repository, modP
 	})
 }
 
+// respondLookupFailed answers a failed upstream lookup of the age policy:
+// the fixed message when the repository could not authenticate to its
+// upstream, the lookup's error otherwise.
+func respondLookupFailed(c *gin.Context, err error) {
+	if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+		repoproxy.RespondUpstreamAuthFailed(c)
+		return
+	}
+	c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+}
+
 // versionAgeAllowed is the download half of the policy: .info, .mod and .zip
 // of a version must not bypass the list. On refusal the 403 is already
 // written.
@@ -290,7 +302,7 @@ func (h *Handler) versionAgeAllowed(c *gin.Context, repo *domain.Repository, mod
 	ctx := c.Request.Context()
 	e, err := h.versionTime(ctx, repo, modPrefix, version)
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		respondLookupFailed(c, err)
 		return false
 	}
 	if !e.found {
@@ -300,7 +312,7 @@ func (h *Handler) versionAgeAllowed(c *gin.Context, repo *domain.Repository, mod
 		// Undated: refused when the module's other versions are dated.
 		listBody, _, err := fetchSmall(ctx, repo, modPrefix+"/@v/list", maxListBytes)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			respondLookupFailed(c, err)
 			return false
 		}
 		if !anyKnown(h.datedVersions(ctx, repo, modPrefix, splitList(listBody))) {

@@ -270,6 +270,10 @@ func (h *Handler) fetchAndRewriteHelmIndex(c *gin.Context, repo *domain.Reposito
 	}
 
 	index, err := fetchHelmIndexDoc(c.Request.Context(), repo, remoteBase)
+	if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+		repoproxy.RespondUpstreamAuthFailed(c)
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -542,8 +546,7 @@ func fetchHelmIndexDoc(ctx context.Context, repo *domain.Repository, remoteBase 
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", "Nexspence/1.0 (proxy)")
 	}
-	repoproxy.SetUpstreamAuth(req, repo)
-	resp, err := repoproxy.ClientFor(repo).Do(req)
+	resp, err := repoproxy.DoUpstream(req, repo)
 	if err != nil {
 		return nil, fmt.Errorf("upstream fetch failed: %w", err)
 	}

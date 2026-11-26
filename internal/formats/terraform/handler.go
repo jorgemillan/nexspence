@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -703,8 +704,11 @@ func (h *Handler) serveProxy(c *gin.Context, repo *domain.Repository, repoName, 
 	}
 	req.Header.Set("Accept", "application/json")
 
-	repoproxy.SetUpstreamAuth(req, repo)
-	resp, err := repoproxy.ClientFor(repo).Do(req)
+	resp, err := repoproxy.DoUpstream(req, repo)
+	if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+		repoproxy.RespondUpstreamAuthFailed(c)
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "upstream: " + err.Error()})
 		return

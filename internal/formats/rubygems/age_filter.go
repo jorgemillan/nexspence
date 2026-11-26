@@ -42,6 +42,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -277,6 +278,10 @@ func (h *Handler) versionAgeAllowed(c *gin.Context, repo *domain.Repository, gem
 	if !known {
 		g, err := h.gemDatesFor(ctx, repo, gem, version)
 		if err != nil {
+			if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+				repoproxy.RespondUpstreamAuthFailed(c)
+				return false
+			}
 			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 			return false
 		}

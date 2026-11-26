@@ -33,6 +33,7 @@ package nuget
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -583,7 +584,7 @@ func (h *Handler) versionAgeAllowed(c *gin.Context, repo *domain.Repository, id,
 	ctx := c.Request.Context()
 	dates, err := h.packageDates(ctx, repo, id, version)
 	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		respondLookupFailed(c, err)
 		return false
 	}
 	if !dates.enforceable {
@@ -596,7 +597,7 @@ func (h *Handler) versionAgeAllowed(c *gin.Context, repo *domain.Repository, id,
 		// proxy pipeline answers its 404) or it is too new to be indexed.
 		listed, err := upstreamLists(ctx, repo, flatIndex, version)
 		if err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			respondLookupFailed(c, err)
 			return false
 		}
 		if !listed {
@@ -615,6 +616,17 @@ func (h *Handler) versionAgeAllowed(c *gin.Context, repo *domain.Repository, id,
 		return false
 	}
 	return true
+}
+
+// respondLookupFailed answers a failed upstream lookup of the age policy:
+// the fixed message when the repository could not authenticate to its
+// upstream, the lookup's error otherwise.
+func respondLookupFailed(c *gin.Context, err error) {
+	if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+		repoproxy.RespondUpstreamAuthFailed(c)
+		return
+	}
+	c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 }
 
 // upstreamLists reports whether the upstream flat container version list

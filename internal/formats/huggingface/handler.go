@@ -30,6 +30,7 @@ package huggingface
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -522,6 +523,10 @@ func (h *Handler) serveProxyResolve(c *gin.Context, repo *domain.Repository, p s
 // the Xet client's own content-defined dedup transport is skipped.
 func (h *Handler) forwardUpstreamHead(c *gin.Context, repo *domain.Repository, p string) {
 	resp, err := h.upstreamHeadHop(c, repo, p)
+	if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+		repoproxy.RespondUpstreamAuthFailed(c)
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -578,7 +583,10 @@ func (h *Handler) upstreamHeadHop(c *gin.Context, repo *domain.Repository, p str
 		if ac := c.GetHeader("Accept"); ac != "" {
 			req.Header.Set("Accept", ac)
 		}
-		repoproxy.SetUpstreamAuth(req, repo)
+		if err := repoproxy.SetUpstreamAuth(req, repo); err != nil {
+			repoproxy.DispatchProxyError(h.deps, repo.Name, p, upstream, err)
+			return nil, err
+		}
 
 		resp, err := client.Do(req)
 		if err != nil {
@@ -617,6 +625,10 @@ func (h *Handler) serveProxyAPI(c *gin.Context, repo *domain.Repository, repoNam
 	// The client's own method is what upstream is asked with: a metadata HEAD
 	// wants headers, and fetching a body to throw away is not more correct.
 	resp, err := h.upstreamRequest(c, repo, c.Request.Method, p)
+	if errors.Is(err, repoproxy.ErrUpstreamAuth) {
+		repoproxy.RespondUpstreamAuthFailed(c)
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -680,8 +692,7 @@ func (h *Handler) upstreamRequest(c *gin.Context, repo *domain.Repository, metho
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
-	repoproxy.SetUpstreamAuth(req, repo)
-	resp, err := repoproxy.ClientFor(repo).Do(req)
+	resp, err := repoproxy.DoUpstream(req, repo)
 	if err != nil {
 		repoproxy.DispatchProxyError(h.deps, repo.Name, p, upstream, err)
 		return nil, fmt.Errorf("upstream: %w", err)
