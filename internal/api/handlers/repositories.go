@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -147,6 +149,7 @@ func (h *RepositoryHandler) Create(c *gin.Context) {
 	}
 	r.Format = domain.RepoFormat(format)
 	r.Type = domain.RepoType(repoType)
+	auditRepoContext(c, r.Name, r.ProxyConfig)
 
 	if err := h.svc.Create(c.Request.Context(), &r); err != nil {
 		if isAlreadyExists(err) {
@@ -187,6 +190,7 @@ func (h *RepositoryHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	auditRepoContext(c, name, updates.ProxyConfig)
 	var presence struct {
 		Online         *bool `json:"online"`
 		AllowAnonymous *bool `json:"allowAnonymous"`
@@ -227,6 +231,29 @@ func (h *RepositoryHandler) Update(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, domain.RedactedRepository(*r))
+}
+
+// auditRepoContext publishes, for the audit event of a repository create or
+// update, the repository name, proxyConfig.remote_auth when the request
+// carries it ("invalid" if it is not a string) and the host of remote_url.
+// It runs before the service validates the request, so a refused one is
+// recorded with the same context. The URL itself is never recorded: it can
+// carry userinfo, a path or a query.
+func auditRepoContext(c *gin.Context, name string, proxyConfig map[string]any) {
+	data := map[string]any{"repository": name}
+	if raw, ok := proxyConfig[domain.RemoteAuthKey]; ok {
+		mode, isString := raw.(string)
+		if !isString {
+			mode = "invalid"
+		}
+		data[domain.RemoteAuthKey] = mode
+	}
+	if remoteURL, ok := proxyConfig["remote_url"].(string); ok {
+		if u, err := url.Parse(strings.TrimSpace(remoteURL)); err == nil && u.Hostname() != "" {
+			data["remote_host"] = u.Hostname()
+		}
+	}
+	c.Set("audit_repo", data)
 }
 
 // Patch handles PATCH /service/rest/v1/repositories/:name — partial update (currently: online toggle only)

@@ -59,6 +59,15 @@ func AuditMiddleware(log logger.Logger, auditRepo repository.AuditRepo) gin.Hand
 			}
 			ctxData["source"] = src
 		}
+		// Merge audit_repo (set by the repository create/update handlers
+		// before validating, so a refused write carries it too). The create
+		// POST has no :name in its route; the handler publishes the name.
+		if repo, ok := c.Get("audit_repo"); ok {
+			if ctxData == nil {
+				ctxData = map[string]any{}
+			}
+			entityName = mergeAuditRepo(ctxData, entityName, repo)
+		}
 
 		e := &domain.AuditEvent{
 			UserID:     strPtr(userIDStr),
@@ -74,6 +83,20 @@ func AuditMiddleware(log logger.Logger, auditRepo repository.AuditRepo) gin.Hand
 		}
 		safego.Go(log, "audit-write", func() { _ = auditRepo.Write(context.Background(), e) })
 	}
+}
+
+// mergeAuditRepo folds what a repository handler published into ctxData and
+// returns the entity name, taken from the published one when the route
+// carried none.
+func mergeAuditRepo(ctxData map[string]any, entityName string, published any) string {
+	data, _ := published.(map[string]any)
+	for k, v := range data {
+		ctxData[k] = v
+	}
+	if name, _ := data["repository"].(string); entityName == "" && name != "" {
+		return name
+	}
+	return entityName
 }
 
 func isAuditablePath(path string) bool {

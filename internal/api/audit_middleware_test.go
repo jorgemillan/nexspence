@@ -1,8 +1,10 @@
 package api_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,7 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nexspence-oss/nexspence/internal/api"
+	"github.com/nexspence-oss/nexspence/internal/api/handlers"
+	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/domain"
+	"github.com/nexspence-oss/nexspence/internal/service"
 	"github.com/nexspence-oss/nexspence/internal/testutil"
 )
 
@@ -240,4 +245,165 @@ func TestAuditMiddleware_RemoteIP_NonEmpty(t *testing.T) {
 	r.ServeHTTP(httptest.NewRecorder(), req)
 	snap := awaitAudit(t, repo, 1)
 	assert.NotEmpty(t, snap[0].RemoteIP, "RemoteIP must be captured from c.ClientIP()")
+}
+
+// buildRepoAuditRouter mounts the real repository handlers behind the audit
+// middleware, with the provider enabled for *.pkg.dev, so the event carries
+// what the handler published before the service validated the request.
+func buildRepoAuditRouter(auditRepo *testutil.AuditRepo, seed ...*domain.Repository) *gin.Engine {
+	repoSvc := service.NewRepositoryService(testutil.NewRepoRepo(seed...), testutil.NewBlobStoreRepo(),
+		testutil.NewBlobStore(), testutil.NewCleanupPolicyRepo()).
+		WithCloudAuth(func() cloudauth.Policy {
+			return cloudauth.Policy{Enabled: true, AllowedHosts: []string{"*.pkg.dev"}}
+		})
+	h := handlers.NewRepositoryHandler(repoSvc, nil)
+
+	r := gin.New()
+	r.Use(api.AuditMiddleware(nil, auditRepo))
+	r.POST("/service/rest/v1/repositories/:format/:type", h.Create)
+	r.PUT("/service/rest/v1/repositories/:format/:type/:name", h.Update)
+	return r
+}
+
+func sendJSON(t *testing.T, r *gin.Engine, method, path, body string) int {
+	t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+// assertNoURLParts checks the event context holds only the audit keys and
+// none of the parts of remote_url beyond its host.
+func assertNoURLParts(t *testing.T, ctx map[string]any, secrets ...string) {
+	t.Helper()
+	for k := range ctx {
+		assert.Contains(t, []string{"repository", "remote_auth", "remote_host"}, k, "unexpected audit context key")
+	}
+	raw, err := json.Marshal(ctx)
+	require.NoError(t, err)
+	for _, s := range secrets {
+		assert.NotContains(t, string(raw), s)
+	}
+}
+
+// CA21: creating a gcp proxy records the mode, the upstream host only and
+// the repository name, which the POST route does not carry.
+func TestAuditMiddleware_RepositoryCreate_RecordsRemoteAuthAndHost(t *testing.T) {
+	repo := testutil.NewAuditRepo()
+	r := buildRepoAuditRouter(repo)
+
+	code := sendJSON(t, r, http.MethodPost, "/service/rest/v1/repositories/docker/proxy",
+		`{"name":"gar-proxy","proxyConfig":{"remote_url":"https://europe-west1-docker.pkg.dev/t52-project/t52-docker?x=1","remote_auth":"gcp"}}`)
+	require.Equal(t, http.StatusCreated, code)
+
+	e := awaitAudit(t, repo, 1)[0]
+	assert.Equal(t, "CREATE", e.Action)
+	assert.Equal(t, "success", e.Result)
+	assert.Equal(t, "gar-proxy", e.EntityName)
+	assert.Equal(t, map[string]any{
+		"repository":  "gar-proxy",
+		"remote_auth": "gcp",
+		"remote_host": "europe-west1-docker.pkg.dev",
+	}, e.Context)
+	assertNoURLParts(t, e.Context, "t52-project", "x=1", "https://")
+}
+
+// CA21: a create refused with 400 (host not allowed) is still recorded, as
+// denied, with the same context and nothing of the URL beyond its host.
+func TestAuditMiddleware_RepositoryCreate_DeniedDisallowedHost(t *testing.T) {
+	repo := testutil.NewAuditRepo()
+	r := buildRepoAuditRouter(repo)
+
+	code := sendJSON(t, r, http.MethodPost, "/service/rest/v1/repositories/docker/proxy",
+		`{"name":"evil-proxy","proxyConfig":{"remote_url":"https://deploy:hunter2@attacker.example/secret/path?token=abc","remote_auth":"gcp"}}`)
+	require.Equal(t, http.StatusBadRequest, code)
+
+	e := awaitAudit(t, repo, 1)[0]
+	assert.Equal(t, "CREATE", e.Action)
+	assert.Equal(t, "denied", e.Result)
+	assert.Equal(t, "evil-proxy", e.EntityName)
+	assert.Equal(t, map[string]any{
+		"repository":  "evil-proxy",
+		"remote_auth": "gcp",
+		"remote_host": "attacker.example",
+	}, e.Context)
+	assertNoURLParts(t, e.Context, "deploy", "hunter2", "secret", "token", "abc")
+}
+
+// CA21: an update records the same keys; the name comes from the route.
+func TestAuditMiddleware_RepositoryUpdate_RecordsRemoteAuthAndHost(t *testing.T) {
+	repo := testutil.NewAuditRepo()
+	r := buildRepoAuditRouter(repo, &domain.Repository{
+		ID: "g1", Name: "gar-proxy", Format: domain.FormatDocker, Type: domain.TypeProxy, Online: true,
+		ProxyConfig: map[string]any{"remote_url": "https://europe-west1-docker.pkg.dev/p/r", "remote_auth": "gcp"},
+	})
+
+	code := sendJSON(t, r, http.MethodPut, "/service/rest/v1/repositories/docker/proxy/gar-proxy",
+		`{"name":"ignored","proxyConfig":{"remote_url":"https://us-docker.pkg.dev/p/r","remote_auth":"gcp"}}`)
+	require.Equal(t, http.StatusOK, code)
+
+	e := awaitAudit(t, repo, 1)[0]
+	assert.Equal(t, "UPDATE", e.Action)
+	assert.Equal(t, "success", e.Result)
+	assert.Equal(t, "gar-proxy", e.EntityName)
+	assert.Equal(t, map[string]any{
+		"repository":  "gar-proxy",
+		"remote_auth": "gcp",
+		"remote_host": "us-docker.pkg.dev",
+	}, e.Context)
+}
+
+// PD9: the host is recorded for a Basic proxy too, remote_auth only when the
+// request carries the key, and a value that is not a string as "invalid".
+func TestAuditMiddleware_RepositoryWrite_RemoteAuthOnlyWhenSent(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		code int
+		want map[string]any
+	}{
+		{
+			name: "basic proxy",
+			body: `{"name":"maven-proxy","proxyConfig":{"remote_url":"https://repo1.maven.org/maven2/","remote_username":"u","remote_password":"p4ss"}}`,
+			code: http.StatusCreated,
+			want: map[string]any{"repository": "maven-proxy", "remote_host": "repo1.maven.org"},
+		},
+		{
+			name: "non-string remote_auth",
+			body: `{"name":"maven-proxy","proxyConfig":{"remote_url":"https://x.pkg.dev/p/r","remote_auth":{"p4ss":1}}}`,
+			code: http.StatusBadRequest,
+			want: map[string]any{"repository": "maven-proxy", "remote_auth": "invalid", "remote_host": "x.pkg.dev"},
+		},
+		{
+			name: "unparsable remote_url",
+			body: `{"name":"maven-proxy","proxyConfig":{"remote_url":"https://bad host/p4ss","remote_auth":"gcp"}}`,
+			code: http.StatusBadRequest,
+			want: map[string]any{"repository": "maven-proxy", "remote_auth": "gcp"},
+		},
+		{
+			name: "hosted without proxyConfig",
+			body: `{"name":"maven-hosted"}`,
+			code: http.StatusCreated,
+			want: map[string]any{"repository": "maven-hosted"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := testutil.NewAuditRepo()
+			r := buildRepoAuditRouter(repo)
+			typ := "proxy"
+			if tc.name == "hosted without proxyConfig" {
+				typ = "hosted"
+			}
+
+			code := sendJSON(t, r, http.MethodPost, "/service/rest/v1/repositories/maven2/"+typ, tc.body)
+			require.Equal(t, tc.code, code)
+
+			e := awaitAudit(t, repo, 1)[0]
+			assert.Equal(t, tc.want, e.Context)
+			assertNoURLParts(t, e.Context, "p4ss")
+		})
+	}
 }
