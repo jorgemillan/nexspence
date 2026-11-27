@@ -235,15 +235,17 @@ func (h *RepositoryHandler) Update(c *gin.Context) {
 
 // auditRepoContext publishes, for the audit event of a repository create or
 // update, the repository name, proxyConfig.remote_auth when the request
-// carries it ("invalid" if it is not a string) and the host of remote_url.
-// It runs before the service validates the request, so a refused one is
-// recorded with the same context. The URL itself is never recorded: it can
-// carry userinfo, a path or a query.
+// carries it and the host of remote_url. remote_auth is recorded only as a
+// mode the server knows ("" or "gcp"); anything else, string or not, is
+// "invalid", so a secret pasted into the field never reaches the audit
+// table. It runs before the service validates the request, so a refused one
+// is recorded with the same context. The URL itself is never recorded: it
+// can carry userinfo, a path or a query.
 func auditRepoContext(c *gin.Context, name string, proxyConfig map[string]any) {
 	data := map[string]any{"repository": name}
-	if raw, ok := proxyConfig[domain.RemoteAuthKey]; ok {
-		mode, isString := raw.(string)
-		if !isString {
+	if _, ok := proxyConfig[domain.RemoteAuthKey]; ok {
+		mode, valid := domain.RemoteAuthMode(proxyConfig)
+		if !valid {
 			mode = "invalid"
 		}
 		data[domain.RemoteAuthKey] = mode

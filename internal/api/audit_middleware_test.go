@@ -377,6 +377,20 @@ func TestAuditMiddleware_RepositoryWrite_RemoteAuthOnlyWhenSent(t *testing.T) {
 			want: map[string]any{"repository": "maven-proxy", "remote_auth": "invalid", "remote_host": "x.pkg.dev"},
 		},
 		{
+			// A string that is neither "" nor "gcp" may be a secret pasted in the
+			// wrong field: the event never keeps it.
+			name: "unknown string remote_auth",
+			body: `{"name":"maven-proxy","proxyConfig":{"remote_url":"https://x.pkg.dev/p/r","remote_auth":"t52-typo-sentinel"}}`,
+			code: http.StatusBadRequest,
+			want: map[string]any{"repository": "maven-proxy", "remote_auth": "invalid", "remote_host": "x.pkg.dev"},
+		},
+		{
+			name: "empty remote_auth",
+			body: `{"name":"maven-proxy","proxyConfig":{"remote_url":"https://repo1.maven.org/maven2/","remote_auth":""}}`,
+			code: http.StatusCreated,
+			want: map[string]any{"repository": "maven-proxy", "remote_auth": "", "remote_host": "repo1.maven.org"},
+		},
+		{
 			name: "unparsable remote_url",
 			body: `{"name":"maven-proxy","proxyConfig":{"remote_url":"https://bad host/p4ss","remote_auth":"gcp"}}`,
 			code: http.StatusBadRequest,
