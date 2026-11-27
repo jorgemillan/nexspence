@@ -220,14 +220,23 @@ The account needs the same reader role.
   the upstream refuses them. Before rolling back, take those proxies offline or
   delete them, or accept that they fail until you upgrade again; `remote_auth`
   is kept and works again after the upgrade. During a rolling upgrade, an old
-  node behaves the same way.
+  node behaves the same way. Two effects to expect on the older version: a
+  Docker `gcp` proxy may answer `404 manifest unknown` rather than an
+  authentication error, so a `gcp` member of a group is skipped silently; and
+  an edit made there that sends `proxyConfig` without `remote_auth` drops the
+  mode, which then has to be set again after the upgrade.
 - **Anonymous access.** A `gcp` proxy with `allowAnonymous` (or a group that
   contains it), with `auth.anonymous_enabled` on, serves private Artifact
   Registry content to anyone who can reach Nexspence.
 - **Do not open the metadata range.** The token comes from the metadata server
   through its own client; `outbound.allowed_internal_cidrs` is not involved.
   Never add `169.254.0.0/16` (or `169.254.169.254`) to it: that would let any
-  proxy repository read the metadata server.
+  proxy repository read the metadata server. `netguard` checks the address
+  Nexspence dials: with a server-wide forward proxy (`proxy.http_proxy` /
+  `proxy.https_proxy`), proxy repositories reach their upstream through it, so
+  blocking internal and metadata addresses is up to the forward proxy. This is
+  how every proxy repository already behaves; `remote_auth` does not change
+  it.
 - **Groups.** A `gcp` member that answers `502` ends the group's lookup, like
   any member in `502` today, so members after it are not tried.
 - **Docker blobs.** Artifact Registry redirects blob downloads to other hosts;
