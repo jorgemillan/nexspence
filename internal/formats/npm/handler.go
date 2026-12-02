@@ -185,7 +185,14 @@ func (h *Handler) serveMetadata(c *gin.Context, repoName, pkgPath string) {
 		// through this proxy instead of upstream (#98); the cache keeps the
 		// upstream original.
 		localBase := h.publicBase(c) + "/repository/" + repo.Name
-		rewrite := func(b []byte) []byte { return RewritePackument(b, localBase) }
+		// A remote_url under a path prefix (Artifact Registry) loses that
+		// prefix from the tarball URLs it advertises: the tarball request is
+		// forwarded through remote_url, which already carries it.
+		remoteURL, err := repoproxy.RemoteURL(repo)
+		if err != nil {
+			remoteURL = ""
+		}
+		rewrite := func(b []byte) []byte { return RewritePackumentForRemote(b, localBase, remoteURL) }
 		if minAge := repoproxy.MinimumPackageAge(repo); minAge > 0 {
 			cutoff := time.Now().Add(-minAge)
 			inner := rewrite
