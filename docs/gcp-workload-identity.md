@@ -220,11 +220,15 @@ The account needs the same reader role.
   the upstream refuses them. Before rolling back, take those proxies offline or
   delete them, or accept that they fail until you upgrade again; `remote_auth`
   is kept and works again after the upgrade. During a rolling upgrade, an old
-  node behaves the same way. Two effects to expect on the older version: a
-  Docker `gcp` proxy may answer `404 manifest unknown` rather than an
-  authentication error, so a `gcp` member of a group is skipped silently; and
-  an edit made there that sends `proxyConfig` without `remote_auth` drops the
-  mode, which then has to be set again after the upgrade.
+  node behaves the same way. What to expect on a version from v2.13.9 on:
+  - straight at the proxy, a Maven, npm or PyPI `gcp` proxy answers the
+    upstream's `401`, and a Docker one answers `401` or `404 manifest unknown`;
+  - in a group, that `401` is an upstream failure like any other: the member
+    is skipped and the next one serves. If none does, the group answers `502`
+    saying the member's upstream answered `401`. For Docker, the `401` on a
+    manifest becomes a `404`, so the member is skipped without a trace;
+  - an edit made there that sends `proxyConfig` without `remote_auth` drops the
+    mode, which then has to be set again after the upgrade.
 - **Anonymous access.** A `gcp` proxy with `allowAnonymous` (or a group that
   contains it), with `auth.anonymous_enabled` on, serves private Artifact
   Registry content to anyone who can reach Nexspence.
@@ -237,7 +241,40 @@ The account needs the same reader role.
   blocking internal and metadata addresses is up to the forward proxy. This is
   how every proxy repository already behaves; `remote_auth` does not change
   it.
-- **Groups.** A `gcp` member that answers `502` ends the group's lookup, like
-  any member in `502` today, so members after it are not tried.
+- **Groups.** A group asks its members in order (hosted members first) and
+  skips a member whose upstream fails:
+  - **Which `gcp` members are skipped.** One that cannot authenticate: no
+    token, credentials unavailable, the provider turned off, a host not in
+    `allowed_hosts`, an invalid `remote_auth`, or a token endpoint (realm) that
+    refuses or fails. Nothing is sent to its upstream, and the group asks the
+    next member. Also, like any proxy member, one whose token is valid but
+    whose upstream refuses the request (`403`, for example a missing IAM role)
+    or fails (`5xx`). Where a failing proxy member still ends the lookup —
+    Docker manifests, and the requests that Terraform, conda, NuGet, Helm and
+    Hugging Face proxies handle themselves — an upstream `403` or `5xx` ends
+    it for a `gcp` member too, while a `gcp` member that cannot authenticate is
+    still skipped.
+  - **When no member serves.** If the `gcp` member was the first to fail
+    because it could not authenticate, the group answers `502` with
+    `upstream authentication failed` (inside the Docker error envelope on
+    `/v2/`), never `401` or `404`. The body carries no detail and no member
+    name; the `X-Nexspence-Source` header names the member, as on any answer
+    the group relays. If another member failed first, the group answers its
+    usual `502`, which names that member and what went wrong.
+  - **Merged indexes.** The npm package document, `maven-metadata.xml` and
+    the PyPI `simple/` pages are merged from every member, and a member that
+    fails is left out. With no other member to merge, they answer `404`
+    (`npm install` stops there, before it asks for a tarball). Listings that
+    must not come out short — npm search, and Docker tag lists, catalog and
+    referrers — answer the failing member's `502` instead.
+  - **Member order.** Put private members (`gcp`, hosted) before public ones,
+    so a name that exists in both is served from the private one.
+  - **Routing rules.** Give public members a routing rule that blocks your
+    private prefixes (Maven group IDs, npm scopes, image namespaces), so those
+    names are never asked of a public registry.
+  - **Dependency confusion.** When a `gcp` member is skipped, the next member
+    answers. If that is a public registry holding a package with the same
+    name as a private one that is not cached yet, the group serves the public
+    package. Member order and routing rules are what prevent it.
 - **Docker blobs.** Artifact Registry redirects blob downloads to other hosts;
   those requests never carry the token.
