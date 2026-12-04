@@ -70,6 +70,11 @@ type fakeGAR struct {
 	slowPath    string
 	slowStarted chan struct{}
 	slowRelease chan struct{}
+
+	// contentStatus, when set, is the answer to a jar or a tarball asked for
+	// with the cloud credential (CA34: the token is good, the content is not
+	// for it).
+	contentStatus int
 }
 
 func (g *fakeGAR) recorded() []garHit {
@@ -84,9 +89,16 @@ func (g *fakeGAR) setRealmMode(mode string) {
 	g.realmMode = mode
 }
 
+func (g *fakeGAR) setContentStatus(status int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.contentStatus = status
+}
+
 func (g *fakeGAR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	g.hits = append(g.hits, garHit{Host: r.Host, Method: r.Method, Path: r.URL.Path, Auth: r.Header.Get("Authorization")})
+	refuse := g.contentStatus
 	g.mu.Unlock()
 
 	switch {
@@ -99,6 +111,9 @@ func (g *fakeGAR) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case !hasCloudBasic(r):
 		w.Header().Set("WWW-Authenticate", `Basic realm="t52"`)
 		w.WriteHeader(http.StatusUnauthorized)
+	case refuse != 0 && (strings.HasSuffix(r.URL.Path, ".jar") || strings.HasSuffix(r.URL.Path, ".tgz")):
+		w.WriteHeader(refuse)
+		fmt.Fprint(w, `{"errors":[{"code":"DENIED","message":"t52-content-refused"}]}`)
 	default:
 		g.content(w, r)
 	}
@@ -937,7 +952,12 @@ func TestCloudAuth_AuditEvents(t *testing.T) {
 
 // ── CA23, CA31: a gcp member of a docker group ──────────────────────
 
-// newPlainRegistry serves garImage anonymously and counts its requests.
+// nextManifest is what t52-next serves for garImage: another digest than the
+// registry's, so an answer says which member served it.
+var nextManifest = []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","annotations":{"t52":"next"}}`)
+
+// newPlainRegistry serves garImage anonymously, as nextManifest, and counts
+// its requests.
 func newPlainRegistry(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	hits := &atomic.Int32{}
@@ -945,8 +965,8 @@ func newPlainRegistry(t *testing.T) (*httptest.Server, *atomic.Int32) {
 		hits.Add(1)
 		if strings.HasPrefix(r.URL.Path, "/v2/"+garImage+"/manifests/") {
 			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
-			w.Header().Set("Docker-Content-Digest", sha256Digest(garManifest))
-			_, _ = w.Write(garManifest)
+			w.Header().Set("Docker-Content-Digest", sha256Digest(nextManifest))
+			_, _ = w.Write(nextManifest)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -969,7 +989,47 @@ func pushHostedImage(t *testing.T, repo, image, tag, admin string) {
 	require.Equal(t, http.StatusCreated, resp.StatusCode, "push manifest: %s", raw)
 }
 
-func TestCloudAuth_GroupMember502(t *testing.T) {
+// createGroupRepo creates a group of the given format through the API.
+func createGroupRepo(t *testing.T, admin, format, name string, members ...string) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"name": name, "online": true,
+		"formatConfig": map[string]any{"member_names": members}})
+	require.NoError(t, err)
+	resp := authReq(t, http.MethodPost, "/service/rest/v1/repositories/"+format+"/group", bytes.NewReader(body), admin)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "create %s group %s: %s", format, name, raw)
+	t.Cleanup(func() {
+		d := authReq(t, http.MethodDelete, "/service/rest/v1/repositories/"+name, nil, admin)
+		d.Body.Close()
+	})
+}
+
+// assertServedByNext checks a group answer that skipped t52-gar-m: t52-next
+// served its own manifest, and says so.
+func assertServedByNext(t *testing.T, code int, hdr http.Header, body []byte, label string) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, code, "%s: a gcp member that cannot authenticate is skipped: %s", label, body)
+	assert.JSONEq(t, string(nextManifest), string(body), label)
+	assert.Equal(t, sha256Digest(nextManifest), hdr.Get("Docker-Content-Digest"), label)
+	assert.Equal(t, "t52-next", hdr.Get("X-Nexspence-Source"), label)
+}
+
+// assertOpaque502 checks the gcp member's own fixed 502 in the Docker
+// envelope: never a 401 or a 404, and no detail or member name in the body.
+func assertOpaque502(t *testing.T, code int, body []byte, label string) {
+	t.Helper()
+	require.Equal(t, http.StatusBadGateway, code, "%s: never a 401 or a 404: %s", label, body)
+	assert.JSONEq(t, garEnvelope, string(body), label)
+	for _, leak := range []string{"t52-detail", "t52-realm-detail", "t52-tok-", "t52-gar-m", "t52-h", "t52-next", "t52-grp"} {
+		assert.NotContains(t, string(body), leak, label)
+	}
+}
+
+// R20: a gcp member that cannot authenticate is an upstream failure like any
+// other (#848). t52-grp asks t52-next after it; t52-grp1 has nothing after it
+// and answers the member's own 502.
+func TestCloudAuth_GroupSkipsMemberThatCannotAuthenticate(t *testing.T) {
 	gar, _, _ := useGAR(t)
 	cloudauthtest.FakeTokens(t, cloudauthtest.Options{})
 	admin := login(t, "admin", "admin123")
@@ -979,16 +1039,10 @@ func TestCloudAuth_GroupMember502(t *testing.T) {
 	pushHostedImage(t, "t52-h", "team/hosted", "1", admin)
 	createCloudProxy(t, "docker", "t52-gar-m", garRemote)
 	createProxyRepo(t, "docker", "t52-next", next.URL)
-	grp := `{"name":"t52-grp","online":true,"formatConfig":{"member_names":["t52-h","t52-gar-m","t52-next"]}}`
-	resp := authReq(t, http.MethodPost, "/service/rest/v1/repositories/docker/group", strings.NewReader(grp), admin)
-	raw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	require.Equal(t, http.StatusCreated, resp.StatusCode, "create group: %s", raw)
-	t.Cleanup(func() {
-		d := authReq(t, http.MethodDelete, "/service/rest/v1/repositories/t52-grp", nil, admin)
-		d.Body.Close()
-	})
+	createGroupRepo(t, admin, "docker", "t52-grp", "t52-h", "t52-gar-m", "t52-next")
+	createGroupRepo(t, admin, "docker", "t52-grp1", "t52-h", "t52-gar-m")
 	reader := selectorUser(t, admin, "t52-grp-reader", `repository == "t52-grp"`, "read", "browse")
+	reader1 := selectorUser(t, admin, "t52-grp1-reader", `repository == "t52-grp1"`, "read", "browse")
 
 	code, _, body := doAs(t, http.MethodGet, "/v2/t52-grp/team/hosted/manifests/1", reader, nil)
 	assert.Equal(t, http.StatusOK, code, "hosted image through the group: %s", body)
@@ -997,32 +1051,118 @@ func TestCloudAuth_GroupMember502(t *testing.T) {
 	assert.JSONEq(t, string(garManifest), string(body))
 	require.Zero(t, nextHits.Load(), "the gcp member answered first")
 
-	// CA23: the token source is down. The gcp member answers 502 and the
-	// walk stops there: t52-next, which has the image, is not asked.
+	// CA23: the token source is down. Nothing is sent to the registry; t52-grp
+	// is served by t52-next, and t52-grp1, with nothing else to ask, answers
+	// the member's opaque 502.
 	cloudauthtest.FakeTokens(t, cloudauthtest.Options{Failing: true})
 	from := len(gar.recorded())
-	code, _, body = doAs(t, http.MethodGet, "/v2/t52-grp/"+garImage+"/manifests/2", reader, nil)
-	assert.Equal(t, http.StatusBadGateway, code)
-	assert.JSONEq(t, garEnvelope, string(body))
-	assert.NotContains(t, string(body), "t52-detail")
-	assert.Zero(t, nextHits.Load(), "the 502 member hides the members behind it")
+	code, hdr, body := doAs(t, http.MethodGet, "/v2/t52-grp/"+garImage+"/manifests/2", reader, nil)
+	assertServedByNext(t, code, hdr, body, "token down via t52-grp")
+	assert.Positive(t, nextHits.Load(), "t52-next is asked after the gcp member")
+	code, _, body = doAs(t, http.MethodGet, "/v2/t52-grp1/"+garImage+"/manifests/2", reader1, nil)
+	assertOpaque502(t, code, body, "token down via t52-grp1")
 	requireNoGARHits(t, gar, from, "nothing is sent without a token")
 
-	// CA31: the realm refuses or fails. Through the group and directly, a
-	// 502 in the Docker envelope; never an anonymous realm request, and
-	// nothing without Authorization after the challenge.
+	// CA31: the realm refuses or fails. Through t52-grp, t52-next serves;
+	// through t52-grp1 and directly, a 502 in the Docker envelope. Never an
+	// anonymous realm request, and nothing without Authorization after the
+	// challenge.
 	cloudauthtest.FakeTokens(t, cloudauthtest.Options{})
 	for _, mode := range []string{"401", "403", "503", "cut"} {
 		gar.setRealmMode(mode)
-		for _, via := range []struct{ repo, token string }{{"t52-grp", reader}, {"t52-gar-m", admin}} {
+		tag := "/manifests/r" + mode
+
+		before := nextHits.Load()
+		from := len(gar.recorded())
+		code, hdr, body := doAs(t, http.MethodGet, "/v2/t52-grp/"+garImage+tag, reader, nil)
+		assertServedByNext(t, code, hdr, body, "realm "+mode+" via t52-grp")
+		assert.Greater(t, nextHits.Load(), before, "realm %s: t52-next is asked", mode)
+		assertCloudRealmHits(t, gar.recorded()[from:], mode+" via t52-grp")
+
+		for _, via := range []struct{ repo, token string }{{"t52-grp1", reader1}, {"t52-gar-m", admin}} {
 			from := len(gar.recorded())
-			code, _, body := doAs(t, http.MethodGet, "/v2/"+via.repo+"/"+garImage+"/manifests/r"+mode, via.token, nil)
-			assert.Equal(t, http.StatusBadGateway, code, "realm %s via %s: %s", mode, via.repo, body)
-			assert.JSONEq(t, garEnvelope, string(body), "realm %s via %s", mode, via.repo)
+			code, _, body := doAs(t, http.MethodGet, "/v2/"+via.repo+"/"+garImage+tag, via.token, nil)
+			assertOpaque502(t, code, body, "realm "+mode+" via "+via.repo)
 			assertCloudRealmHits(t, gar.recorded()[from:], mode+" via "+via.repo)
 		}
 	}
-	assert.Zero(t, nextHits.Load())
+}
+
+// ── CA34: a good token, and the registry refuses the content ────────
+
+// newContentUpstream serves every jar and tarball anonymously as
+// "central:<path>", or answers status to everything when status is not 0.
+func newContentUpstream(t *testing.T, status int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case status != 0:
+			w.WriteHeader(status)
+		case strings.HasSuffix(r.URL.Path, ".jar"), strings.HasSuffix(r.URL.Path, ".tgz"):
+			w.Header().Set("Content-Type", "application/octet-stream")
+			fmt.Fprint(w, "central:"+r.URL.Path)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// CA34: the token is good and the registry refuses the jar or the tarball.
+// Straight at the gcp proxy that is the answer, as with a Basic proxy in front
+// of an upstream that refuses the same way; through a group it is #848's
+// upstream failure — skipped, and reported generically when nothing else
+// serves. No body carries the cloud token.
+func TestCloudAuth_GroupValidTokenUpstreamRefusal(t *testing.T) {
+	gar, _, _ := useGAR(t)
+	cloudauthtest.FakeTokens(t, cloudauthtest.Options{})
+	admin := login(t, "admin", "admin123")
+	central := newContentUpstream(t, 0)
+
+	for _, f := range []struct{ format, remote, kind string }{
+		{"maven2", garMavenBase, "mvn"},
+		{"npm", garRemote + "/t52-proj/t52-npm", "npm"},
+	} {
+		createCloudProxy(t, f.format, "t52-ca34-gcp-"+f.kind, f.remote)
+		createProxyRepo(t, f.format, "t52-ca34-central-"+f.kind, central.URL)
+		createGroupRepo(t, admin, f.format, "t52-ca34-gc-"+f.kind, "t52-ca34-gcp-"+f.kind, "t52-ca34-central-"+f.kind)
+		createGroupRepo(t, admin, f.format, "t52-ca34-g-"+f.kind, "t52-ca34-gcp-"+f.kind)
+	}
+
+	for _, status := range []int{http.StatusForbidden, http.StatusServiceUnavailable} {
+		refusing := newContentUpstream(t, status)
+		gar.setContentStatus(status)
+		for _, f := range []struct{ format, kind, path string }{
+			{"maven2", "mvn", fmt.Sprintf("/org/t52/refused/%d/refused-%d.jar", status, status)},
+			{"npm", "npm", fmt.Sprintf("/t52-pkg/-/t52-pkg-1.0.%d.tgz", status)},
+		} {
+			label := fmt.Sprintf("%s %d", f.kind, status)
+			basic := fmt.Sprintf("t52-ca34-basic-%s-%d", f.kind, status)
+			createProxyRepo(t, f.format, basic, refusing.URL)
+
+			from := len(gar.recorded())
+			code, _, direct := doAs(t, http.MethodGet, "/repository/t52-ca34-gcp-"+f.kind+f.path, admin, nil)
+			basicCode, _, _ := doAs(t, http.MethodGet, "/repository/"+basic+f.path, admin, nil)
+			assert.Equal(t, status, code, "%s: straight at the gcp proxy: %s", label, direct)
+			assert.Equal(t, basicCode, code, "%s: the gcp proxy answers what a Basic proxy answers", label)
+			assert.NotEmpty(t, gar.recorded()[from:], "%s: the registry was asked", label)
+
+			code, hdr, served := doAs(t, http.MethodGet, "/repository/t52-ca34-gc-"+f.kind+f.path, admin, nil)
+			require.Equal(t, http.StatusOK, code, "%s: [gcp, central]: %s", label, served)
+			assert.Equal(t, "central:"+f.path, string(served), label)
+			assert.Equal(t, "t52-ca34-central-"+f.kind, hdr.Get("X-Nexspence-Source"), label)
+
+			code, _, alone := doAs(t, http.MethodGet, "/repository/t52-ca34-g-"+f.kind+f.path, admin, nil)
+			require.Equal(t, http.StatusBadGateway, code, "%s: [gcp]: %s", label, alone)
+			assert.Contains(t, string(alone),
+				fmt.Sprintf(`member \"t52-ca34-gcp-%s\" could not answer: its upstream answered %d`, f.kind, status), label)
+
+			for _, b := range [][]byte{direct, served, alone} {
+				assert.NotContains(t, string(b), "t52-tok-", label)
+			}
+		}
+	}
 }
 
 // assertCloudRealmHits checks a failed cloud OCI flow: the realm always got
