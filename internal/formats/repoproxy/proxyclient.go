@@ -18,6 +18,7 @@ import (
 
 	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/domain"
+	"github.com/nexspence-oss/nexspence/internal/formats"
 	"github.com/nexspence-oss/nexspence/internal/logger"
 	"github.com/nexspence-oss/nexspence/internal/netguard"
 )
@@ -514,9 +515,20 @@ func DoUpstream(req *http.Request, repo *domain.Repository) (*http.Response, err
 	return client.Do(req) //nolint:gosec // G704: the format handler builds req from the validated remote_url, and ClientFor's client dials through netguard
 }
 
+// MarkUpstreamAuthFailure marks c as a request whose proxy could not
+// authenticate to its upstream (formats.UpstreamAuthFailureKey). Every writer
+// of the opaque 502 calls it, so a group can skip the member that wrote it.
+func MarkUpstreamAuthFailure(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(formats.UpstreamAuthFailureKey, true)
+}
+
 // RespondUpstreamAuthFailed answers a request whose upstream fetch failed
 // with ErrUpstreamAuth: 502 and the fixed message, nothing else.
 func RespondUpstreamAuthFailed(c *gin.Context) {
+	MarkUpstreamAuthFailure(c)
 	c.JSON(http.StatusBadGateway, gin.H{"error": UpstreamAuthFailedMessage})
 }
 

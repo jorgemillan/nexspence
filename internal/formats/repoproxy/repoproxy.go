@@ -522,8 +522,10 @@ type ServeOptions struct {
 }
 
 // writeUpstreamAuthError answers a request whose fetch failed with
-// ErrUpstreamAuth, in the route's own shape when it has one.
+// ErrUpstreamAuth, in the route's own shape when it has one. The mark goes on
+// first, so a route's own writer cannot leave it out.
 func (o ServeOptions) writeUpstreamAuthError(c *gin.Context) {
+	MarkUpstreamAuthFailure(c)
 	if o.WriteUpstreamAuthError != nil {
 		o.WriteUpstreamAuthError(c)
 		return

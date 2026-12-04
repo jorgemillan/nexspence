@@ -1129,6 +1129,7 @@ func storeError(c *gin.Context, err error) {
 // with repoproxy.ErrUpstreamAuth — a cloud-authenticated repository that could
 // not authenticate — with the fixed message in the Docker error envelope.
 func writeUpstreamAuthError(c *gin.Context) {
+	repoproxy.MarkUpstreamAuthFailure(c)
 	dockerError(c, http.StatusBadGateway, "UNKNOWN", repoproxy.UpstreamAuthFailedMessage)
 }
 

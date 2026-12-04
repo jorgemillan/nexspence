@@ -42,3 +42,13 @@ const GroupRepoKey = "nexspence.group_repo"
 // kept: when no member can serve, the group reports what broke instead of
 // claiming the artifact does not exist (#847).
 const UpstreamFailureKey = "nexspence.upstream_failure"
+
+// UpstreamAuthFailureKey is set (to true) on the gin context of a request whose
+// proxy could not authenticate to its upstream — a cloud credential that could
+// not be obtained or was refused — so nothing was sent and the answer is the
+// opaque 502 of repoproxy.UpstreamAuthFailedMessage. A group treats such a
+// member as a miss and asks the next one; when no member can serve, it relays
+// that member's own answer. It is not UpstreamFailureKey: that one carries the
+// status an upstream answered, which strict index mergers judge, and this
+// upstream was asked nothing.
+const UpstreamAuthFailureKey = "nexspence.upstream_auth_failure"

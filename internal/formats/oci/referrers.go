@@ -152,6 +152,7 @@ func (h *Handler) proxyReferrers(c *gin.Context, repo *domain.Repository, imageN
 	if errors.Is(err, repoproxy.ErrUpstreamAuth) {
 		// A cloud-authenticated proxy that could not authenticate: the fixed
 		// message and nothing more, to the client and to the webhook.
+		repoproxy.MarkUpstreamAuthFailure(c)
 		h.upstreamUnusable(c, repo, repoPath, "", "UNKNOWN", repoproxy.UpstreamAuthFailedMessage)
 		return
 	}

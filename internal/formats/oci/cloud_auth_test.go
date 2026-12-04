@@ -12,13 +12,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/cloudauth/cloudauthtest"
 	"github.com/nexspence-oss/nexspence/internal/domain"
+	"github.com/nexspence-oss/nexspence/internal/formats"
+	"github.com/nexspence-oss/nexspence/internal/formats/oci"
 	"github.com/nexspence-oss/nexspence/internal/formats/repoproxy"
+	"github.com/nexspence-oss/nexspence/internal/requestctx"
+	"github.com/nexspence-oss/nexspence/internal/testutil"
 )
 
 // A proxy with remote_auth "gcp" that cannot authenticate answers every /v2/
@@ -296,4 +301,73 @@ func TestCloudAuth_BlobWaitersGetTheEnvelope(t *testing.T) {
 		assert.JSONEq(t, cloudEnvelope, w.Body.String())
 	}
 	assert.Empty(t, gar.recorded())
+}
+
+// markedGet answers path for repo and reports whether the request's context
+// came out marked as an upstream authentication failure. The mark is read the
+// way a group reads it: after the handler returned.
+func markedGet(t *testing.T, repo *domain.Repository, method, path string) (*httptest.ResponseRecorder, bool) {
+	t.Helper()
+	h := oci.New(formats.Deps{
+		Repos:      testutil.NewRepoRepo(repo),
+		Blobs:      testutil.NewBlobStoreRepo(),
+		Components: testutil.NewComponentRepo(),
+		Assets:     testutil.NewAssetRepo(),
+		BlobStore:  testutil.NewBlobStore(),
+		BaseURL:    "http://localhost:8080",
+		Webhooks:   &lockedDispatcher{},
+	})
+	marked := false
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Request = c.Request.WithContext(requestctx.WithUser(c.Request.Context(), "test-user-id", "testuser"))
+		c.Next()
+		marked = c.GetBool(formats.UpstreamAuthFailureKey)
+	})
+	r.Any("/repository/:repoName/*path", func(c *gin.Context) { h.ServeHTTP(c) })
+	req := httptest.NewRequest(method, "/repository/"+repo.Name+path, nil)
+	req.Header.Set("Accept", "application/vnd.oci.image.manifest.v1+json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w, marked
+}
+
+// R20: every opaque 502 a /v2/ route writes — manifests, blobs, referrers —
+// carries the mark a group skips the member on; an upstream that refused a
+// proxy without remote_auth is not an authentication failure of ours.
+func TestCloudAuth_MarksEveryOpaque502(t *testing.T) {
+	for _, rt := range cloudRoutes {
+		t.Run("gcp without token/"+rt.name, func(t *testing.T) {
+			useCloudGAR(t)
+			cloudauthtest.FakeTokens(t, cloudauthtest.Options{Failing: true})
+
+			w, marked := markedGet(t, cloudOCIRepo(), rt.method, rt.path)
+
+			require.Equal(t, http.StatusBadGateway, w.Code, w.Body.String())
+			assert.True(t, marked, "the opaque 502 is not marked")
+		})
+	}
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("basic upstream %d/manifest", status), func(t *testing.T) {
+			orig := repoproxy.UpstreamClient
+			repoproxy.UpstreamClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)),
+					Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+					Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: req,
+				}, nil
+			})}
+			t.Cleanup(func() { repoproxy.UpstreamClient = orig })
+			repo := &domain.Repository{
+				ID: "plain", Name: "plain", Format: domain.FormatDocker, Type: domain.TypeProxy, Online: true,
+				ProxyConfig: map[string]any{"remote_url": "https://registry.example.test",
+					"remote_username": "deploy", "remote_password": "s3cret"},
+			}
+
+			w, marked := markedGet(t, repo, http.MethodGet, "/v2/"+cloudGARImage+"/manifests/1")
+
+			assert.NotContains(t, w.Body.String(), repoproxy.UpstreamAuthFailedMessage)
+			assert.False(t, marked, "an upstream that answered %d is marked as an authentication failure", status)
+		})
+	}
 }
