@@ -118,10 +118,12 @@ type memberCall struct {
 	cancel context.CancelFunc
 }
 
-// memberFault is a member that could not answer the group.
+// memberFault is a member that could not answer the group. rec is the
+// member's own answer when that is what the group relays (see answerFault).
 type memberFault struct {
 	member string
 	reason string
+	rec    *httptest.ResponseRecorder
 }
 
 // upstreamFailureOf reports the upstream status that broke a member, if the
@@ -240,6 +242,15 @@ func (h *Handler) serveGet(c *gin.Context) {
 		if code == 0 {
 			code = http.StatusOK
 		}
+		if call.sub.GetBool(formats.UpstreamAuthFailureKey) {
+			// The member could not authenticate to its upstream: a miss like
+			// any upstream failure, and its own answer is the one to relay
+			// if nothing else serves the path.
+			if fault == nil {
+				fault = &memberFault{member: memberName, rec: rec}
+			}
+			continue
+		}
 		if code == http.StatusNotFound {
 			// A miss. If the member's upstream is what failed, that is worth
 			// keeping: it is why the group has nothing to serve.
@@ -273,15 +284,27 @@ func (h *Handler) serveGet(c *gin.Context) {
 	// Nothing served the path. If a member could not answer, that is the
 	// reason — and it is a different fact from "the artifact does not exist".
 	if fault != nil {
-		c.JSON(http.StatusBadGateway, gin.H{
-			"error": fmt.Sprintf("group %q: no member could serve %q — member %q could not answer: %s",
-				repoName, filePath, fault.member, fault.reason),
-		})
+		h.answerFault(c, repoName, filePath, fault)
 		return
 	}
 
 	c.JSON(http.StatusNotFound, gin.H{
 		"error": fmt.Sprintf("artifact not found in any member of group %q", repoName),
+	})
+}
+
+// answerFault answers a group request no member could serve with the first
+// member that could not answer. A member that could not authenticate to its
+// upstream sent it nothing, so there is no upstream status to report: its own
+// answer is relayed instead.
+func (h *Handler) answerFault(c *gin.Context, repoName, filePath string, fault *memberFault) {
+	if fault.rec != nil {
+		h.relayMemberFailure(c, fault.member, fault.rec)
+		return
+	}
+	c.JSON(http.StatusBadGateway, gin.H{
+		"error": fmt.Sprintf("group %q: no member could serve %q — member %q could not answer: %s",
+			repoName, filePath, fault.member, fault.reason),
 	})
 }
 

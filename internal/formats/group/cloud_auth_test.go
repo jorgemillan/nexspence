@@ -22,15 +22,17 @@ import (
 	"github.com/nexspence-oss/nexspence/internal/formats/repoproxy"
 )
 
-// An OCI group whose proxy member has remote_auth "gcp": the member that
-// cannot authenticate answers the fixed 502 in the Docker envelope, and the
-// group relays it as it relays any member's 502 — the walk stops there, the
-// members behind it are not asked, and the answer is never a 401 or a 404.
+// An OCI group whose proxy member has remote_auth "gcp": a member that cannot
+// authenticate is an upstream failure like any other (#848) — the group asks
+// the members behind it. When none of them serves the path, the group answers
+// the member's own fixed 502 in the Docker envelope: never a 401 or a 404, and
+// never the generic report, which would claim the upstream answered (R20).
 
 const (
 	grpGARHost   = "europe-west1-docker.pkg.dev"
 	grpGARRemote = "https://" + grpGARHost
 	grpGARImage  = "t52-proj/t52-docker/img"
+	grpOnlyGAR   = "t52-proj/t52-docker/only-gar" // an image t52-next does not have
 	grpGARBearer = "Bearer t52-bearer-1"
 	grpBlob      = "t52 layer bytes"
 	grpEnvelope  = `{"errors":[{"code":"UNKNOWN","message":"upstream authentication failed"}]}`
@@ -99,9 +101,10 @@ func (g *grpGAR) RoundTrip(req *http.Request) (*http.Response, error) {
 	return grpReply(req, http.StatusOK, http.Header{"Content-Type": {"application/vnd.oci.image.manifest.v1+json"}}, ociImageManifest), nil
 }
 
-// cloudGroup is t52-grp over a hosted member, the gcp proxy and, behind it,
-// t52-next: a plain proxy that holds the same image. The returned counter is
-// how many requests reached t52-next's upstream.
+// cloudGroup is a hosted member, the gcp proxy t52-gar and t52-next, a plain
+// proxy that holds the GAR image too (not grpOnlyGAR), under two groups:
+// t52-grp = [t52-h, t52-gar, t52-next] and t52-grp1 = [t52-h, t52-gar]. next
+// counts the requests that reached t52-next's upstream.
 type cloudGroup struct {
 	gar  *grpGAR
 	next *atomic.Int32
@@ -120,12 +123,15 @@ func newCloudGroup(t *testing.T) cloudGroup {
 	next := &atomic.Int32{}
 	nextUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next.Add(1)
-		if strings.Contains(r.URL.Path, "/blobs/") {
+		switch {
+		case strings.Contains(r.URL.Path, "/"+grpOnlyGAR+"/"):
+			w.WriteHeader(http.StatusNotFound)
+		case strings.Contains(r.URL.Path, "/blobs/"):
 			_, _ = io.WriteString(w, grpBlob)
-			return
+		default:
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			_, _ = io.WriteString(w, ociImageManifest)
 		}
-		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
-		_, _ = io.WriteString(w, ociImageManifest)
 	}))
 	t.Cleanup(nextUp.Close)
 
@@ -134,9 +140,10 @@ func newCloudGroup(t *testing.T) cloudGroup {
 	hosted := hostedOCI("t52-h")
 	nextRepo := proxyOCI("t52-next", nextUp.URL)
 	grp := ociGroup("t52-grp", "t52-h", "t52-gar", "t52-next")
+	grp1 := ociGroup("t52-grp1", "t52-h", "t52-gar")
 
 	hook := &grpDispatcher{}
-	r := ociGroupEngineWithDeps(func(d *formats.Deps) { d.Webhooks = hook }, grp, hosted, gcp, nextRepo)
+	r := ociGroupEngineWithDeps(func(d *formats.Deps) { d.Webhooks = hook }, grp, grp1, hosted, gcp, nextRepo)
 	pushOCIManifest(t, r, "t52-h", "t52-hosted/app", "1", ociImageManifest)
 	return cloudGroup{gar: gar, next: next, r: r, hook: hook}
 }
@@ -167,7 +174,11 @@ func (d *grpDispatcher) proxyErrors() []domain.WebhookPayload {
 }
 
 func (g cloudGroup) get(path string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodGet, "/repository/t52-grp"+path, nil)
+	return g.getFrom("t52-grp", path)
+}
+
+func (g cloudGroup) getFrom(group, path string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/repository/"+group+path, nil)
 	req.Header.Set("Accept", "application/vnd.oci.image.manifest.v1+json")
 	w := httptest.NewRecorder()
 	g.r.ServeHTTP(w, req)
@@ -180,20 +191,47 @@ var grpPulls = []struct{ name, path string }{
 	{"blob", "/v2/" + grpGARImage + "/blobs/" + ociDigest(grpBlob)},
 }
 
-// assertMemberCutTheWalk checks the group answered t52-gar's opaque 502, that
-// t52-next was never asked, and that the webhook said nothing more.
-func assertMemberCutTheWalk(t *testing.T, g cloudGroup, w *httptest.ResponseRecorder) {
+// grpOnlyGARPulls are the same requests for an image t52-next does not have.
+var grpOnlyGARPulls = []struct{ name, path string }{
+	{"manifest", "/v2/" + grpOnlyGAR + "/manifests/1"},
+	{"blob", "/v2/" + grpOnlyGAR + "/blobs/" + ociDigest(grpBlob)},
+}
+
+// assertGARWebhooks checks every proxy.error event is t52-gar's, with the
+// fixed message and nothing from the token source.
+func assertGARWebhooks(t *testing.T, g cloudGroup) {
+	t.Helper()
+	for _, e := range g.hook.proxyErrors() {
+		assert.Equal(t, "t52-gar", e.Repository)
+		assert.Equal(t, repoproxy.UpstreamAuthFailedMessage, e.Asset["error"])
+		assert.NotContains(t, fmt.Sprint(e.Asset), "t52-detail-")
+		assert.NotContains(t, fmt.Sprint(e.Asset), "t52-tok-")
+	}
+}
+
+// assertSkippedToNext checks the group skipped t52-gar and t52-next served
+// the path.
+func assertSkippedToNext(t *testing.T, g cloudGroup, w *httptest.ResponseRecorder) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, w.Code, "a gcp member that cannot authenticate is skipped: %s", w.Body.String())
+	assert.Equal(t, "t52-next", w.Header().Get("X-Nexspence-Source"))
+	assert.Positive(t, g.next.Load(), "t52-next is asked after t52-gar")
+	assertGARWebhooks(t, g)
+}
+
+// assertOpaqueAfterWalk checks that, with nothing else serving the path, the
+// group answered t52-gar's own fixed 502 in the Docker envelope — not a 401 or
+// a 404, not the generic report, and with no detail or member name in the body.
+func assertOpaqueAfterWalk(t *testing.T, g cloudGroup, w *httptest.ResponseRecorder) {
 	t.Helper()
 	require.Equal(t, http.StatusBadGateway, w.Code, "a gcp member that cannot authenticate is a 502, never a 401 or a 404: %s", w.Body.String())
 	assert.JSONEq(t, grpEnvelope, w.Body.String())
-	assert.Equal(t, "t52-gar", w.Header().Get("X-Nexspence-Source"))
-	assert.NotContains(t, w.Body.String(), "t52-detail-")
-	assert.NotContains(t, w.Body.String(), "t52-realm-detail")
-	assert.Zero(t, g.next.Load(), "the member in 502 stops the walk: t52-next is not asked")
-	for _, e := range g.hook.proxyErrors() {
-		assert.Equal(t, repoproxy.UpstreamAuthFailedMessage, e.Asset["error"])
-		assert.NotContains(t, fmt.Sprint(e.Asset), "t52-detail-")
+	for _, leak := range []string{"t52-detail-", "t52-realm-detail", "t52-tok-", "t52-gar", "t52-h", "t52-next", "t52-grp"} {
+		assert.NotContains(t, w.Body.String(), leak)
 	}
+	// The member's name travels in the source header, as on any relayed answer.
+	assert.Equal(t, "t52-gar", w.Header().Get("X-Nexspence-Source"))
+	assertGARWebhooks(t, g)
 }
 
 // CA23: with a token, the hosted image and the GAR image both pull through
@@ -224,9 +262,9 @@ func TestCloudAuth_GroupPullsHostedAndGAR(t *testing.T) {
 	}
 }
 
-// CA23, CA32: no token — the gcp member answers the fixed 502 and covers
-// t52-next, which has the image too. Nothing reaches the GAR.
-func TestCloudAuth_GroupMemberWithoutTokenIsOpaque502(t *testing.T) {
+// CA23 (a), CA32: no token — the group skips t52-gar and t52-next serves the
+// image. Nothing reaches the GAR, and the webhook says the fixed message.
+func TestCloudAuth_GroupMemberWithoutTokenIsSkipped(t *testing.T) {
 	for _, p := range grpPulls {
 		t.Run(p.name, func(t *testing.T) {
 			g := newCloudGroup(t)
@@ -234,18 +272,59 @@ func TestCloudAuth_GroupMemberWithoutTokenIsOpaque502(t *testing.T) {
 
 			w := g.get(p.path)
 
-			assertMemberCutTheWalk(t, g, w)
+			assertSkippedToNext(t, g, w)
 			assert.Empty(t, g.gar.recorded())
 			assert.NotEmpty(t, g.hook.proxyErrors(), "the failure is reported on the proxy.error webhook")
 		})
 	}
 }
 
-// CA31: the realm refuses or fails — through the group too, the answer is the
-// fixed 502 (never the 401 the mask would turn into a 404), and after the
-// challenge no request goes without Authorization.
-func TestCloudAuth_GroupMemberRealmFailureIsOpaque502(t *testing.T) {
-	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2accesstoken:t52-tok-1"))
+// CA23 (b), CA31: no token and no other member serves the path — t52-grp1,
+// whose only proxy is t52-gar, and t52-grp for an image t52-next does not
+// have (t52-next is asked and misses). Either way the answer is t52-gar's own
+// fixed 502, and nothing reaches the GAR.
+func TestCloudAuth_GroupMemberWithoutTokenIsOpaqueWhenNothingServes(t *testing.T) {
+	cases := []struct {
+		group     string
+		pulls     []struct{ name, path string }
+		nextAsked bool
+	}{
+		{"t52-grp1", grpPulls, false},
+		{"t52-grp", grpOnlyGARPulls, true},
+	}
+	for _, tc := range cases {
+		for _, p := range tc.pulls {
+			t.Run(tc.group+"/"+p.name, func(t *testing.T) {
+				g := newCloudGroup(t)
+				cloudauthtest.FakeTokens(t, cloudauthtest.Options{Failing: true})
+
+				w := g.getFrom(tc.group, p.path)
+
+				assertOpaqueAfterWalk(t, g, w)
+				assert.Empty(t, g.gar.recorded())
+				assert.NotEmpty(t, g.hook.proxyErrors(), "the failure is reported on the proxy.error webhook")
+				assert.Equal(t, tc.nextAsked, g.next.Load() > 0, "t52-next asked")
+			})
+		}
+	}
+}
+
+// assertRealmHops checks the GAR saw the challenge probe and one realm
+// request with the cloud credential, and nothing more: no anonymous realm
+// request, no repeat without Authorization.
+func assertRealmHops(t *testing.T, g cloudGroup) {
+	t.Helper()
+	hops := g.gar.recorded()
+	require.Len(t, hops, 2, "the challenge probe and one realm request, nothing more: %+v", hops)
+	assert.Empty(t, hops[0].auth, "the first request goes before the realm is known")
+	assert.Equal(t, "/v2/token", hops[1].path)
+	assert.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte("oauth2accesstoken:t52-tok-1")), hops[1].auth,
+		"no anonymous realm request")
+}
+
+// CA31: the realm refuses or fails — through t52-grp the group skips t52-gar
+// and t52-next serves the image.
+func TestCloudAuth_GroupMemberRealmFailureIsSkipped(t *testing.T) {
 	for _, mode := range []string{"401", "403", "503", "cut"} {
 		for _, p := range grpPulls {
 			t.Run(mode+"/"+p.name, func(t *testing.T) {
@@ -255,13 +334,45 @@ func TestCloudAuth_GroupMemberRealmFailureIsOpaque502(t *testing.T) {
 
 				w := g.get(p.path)
 
-				assertMemberCutTheWalk(t, g, w)
-				hops := g.gar.recorded()
-				require.Len(t, hops, 2, "the challenge probe and one realm request, nothing more: %+v", hops)
-				assert.Empty(t, hops[0].auth, "the first request goes before the realm is known")
-				assert.Equal(t, "/v2/token", hops[1].path)
-				assert.Equal(t, basic, hops[1].auth, "no anonymous realm request")
+				assertSkippedToNext(t, g, w)
+				assertRealmHops(t, g)
 			})
 		}
 	}
+}
+
+// CA31: the realm refuses or fails and no other member has the image
+// (t52-grp1) — the fixed 502, never the 401 the mask would turn into a 404.
+func TestCloudAuth_GroupMemberRealmFailureIsOpaqueWhenNothingServes(t *testing.T) {
+	for _, mode := range []string{"401", "403", "503", "cut"} {
+		for _, p := range grpPulls {
+			t.Run(mode+"/"+p.name, func(t *testing.T) {
+				g := newCloudGroup(t)
+				g.gar.realmMode = mode
+				cloudauthtest.FakeTokens(t, cloudauthtest.Options{})
+
+				w := g.getFrom("t52-grp1", p.path)
+
+				assertOpaqueAfterWalk(t, g, w)
+				assertRealmHops(t, g)
+			})
+		}
+	}
+}
+
+// R20: referrers is a strict index — a listing must never be quietly short —
+// so the failure of t52-gar is fatal there: the group relays its fixed 502
+// and does not ask t52-next.
+func TestCloudAuth_GroupStrictReferrersStayFatal(t *testing.T) {
+	g := newCloudGroup(t)
+	cloudauthtest.FakeTokens(t, cloudauthtest.Options{Failing: true})
+
+	w := g.get("/v2/" + grpGARImage + "/referrers/" + ociDigest(ociImageManifest))
+
+	require.Equal(t, http.StatusBadGateway, w.Code, w.Body.String())
+	assert.JSONEq(t, grpEnvelope, w.Body.String())
+	assert.Equal(t, "t52-gar", w.Header().Get("X-Nexspence-Source"))
+	assert.Zero(t, g.next.Load(), "a strict index stops at the fatal member")
+	assert.Empty(t, g.gar.recorded())
+	assertGARWebhooks(t, g)
 }
