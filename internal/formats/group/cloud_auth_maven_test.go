@@ -269,8 +269,9 @@ func TestCloudAuth_MavenGroupValidTokenUpstreamRefusal(t *testing.T) {
 }
 
 // H1: maven-metadata.xml is a merged index that is not strict — a member that
-// failed contributes nothing, so with no other member the index is not found,
-// as with any mirror under #848.
+// failed contributes nothing. With no other member the group could not ask
+// anyone, so it answers 502 and names that member (#863), never a 404 that
+// would claim the index does not exist.
 func TestCloudAuth_MavenGroupMetadataOmitsTheMember(t *testing.T) {
 	central := mvnCentral(t)
 	m := newCloudMaven(t, nil,
@@ -287,8 +288,9 @@ func TestCloudAuth_MavenGroupMetadataOmitsTheMember(t *testing.T) {
 	assert.Equal(t, "central", w.Header().Get("X-Nexspence-Source"))
 
 	w = m.get("t52-gcp", mvnMetadata)
-	assert.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-	assert.Contains(t, w.Body.String(), "index not found in any member")
+	assert.Equal(t, http.StatusBadGateway, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `member \"gcp-roto\" could not answer`)
+	assert.NotContains(t, w.Body.String(), "t52-detail")
 }
 
 // R10, R20: two requests through the group for the same artifact share the

@@ -263,8 +263,9 @@ The account needs the same reader role.
     usual `502`, which names that member and what went wrong.
   - **Merged indexes.** The npm package document, `maven-metadata.xml` and
     the PyPI `simple/` pages are merged from every member, and a member that
-    fails is left out. With no other member to merge, they answer `404`
-    (`npm install` stops there, before it asks for a tarball). Listings that
+    fails is left out. With no other member to merge, they answer `502`
+    and name the member that could not answer (`npm install` stops there,
+    before it asks for a tarball). Listings that
     must not come out short — npm search, and Docker tag lists, catalog and
     referrers — answer the failing member's `502` instead.
   - **Member order.** Put private members (`gcp`, hosted) before public ones,
