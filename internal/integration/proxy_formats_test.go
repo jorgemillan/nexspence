@@ -10,16 +10,20 @@ package integration
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/nexspence-oss/nexspence/internal/testutil/pgtest"
 )
 
 // createProxyRepo creates a proxy repository of the given format through the
@@ -305,6 +309,160 @@ func TestProxyNpmScoped_RealShape(t *testing.T) {
 		"tarball URLs must be rewritten onto the proxy")
 	assert.NotContains(t, pack, up.URL)
 	assert.Equal(t, "tgz-bytes", fetchOK(t, "/repository/npm-real/@types/node/-/node-20.0.0.tgz"))
+}
+
+// ── npm (Artifact Registry shape: registry under a path prefix) ──
+
+const npmUpstreamPrefix = "/t53-proj/t53-npm"
+
+// npmPrefixUpstream fakes an npm registry served under a path prefix, the
+// shape of Artifact Registry (https://REGION-npm.pkg.dev/PROJECT/REPO): the
+// packuments and tarballs exist only under the prefix, the tarball URLs carry
+// it, and any other path is a 404. It records every RequestURI it receives.
+type npmPrefixUpstream struct {
+	*httptest.Server
+	mu   sync.Mutex
+	seen []string
+}
+
+func newNpmPrefixUpstream(t *testing.T) *npmPrefixUpstream {
+	t.Helper()
+	up := &npmPrefixUpstream{}
+	up.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up.mu.Lock()
+		up.seen = append(up.seen, r.RequestURI)
+		up.mu.Unlock()
+		base := up.URL + npmUpstreamPrefix
+		switch r.RequestURI {
+		case npmUpstreamPrefix + "/t53-pkg":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"name":"t53-pkg","versions":{"1.0.0":{"name":"t53-pkg","version":"1.0.0","dist":{"tarball":"%s/t53-pkg/-/t53-pkg-1.0.0.tgz"}}}}`, base)
+		case npmUpstreamPrefix + "/@t53%2Fpkg":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"name":"@t53/pkg","versions":{"1.0.0":{"name":"@t53/pkg","version":"1.0.0","dist":{"tarball":"%s/@t53/pkg/-/pkg-1.0.0.tgz"}}}}`, base)
+		case npmUpstreamPrefix + "/t53-pkg/-/t53-pkg-1.0.0.tgz":
+			fmt.Fprint(w, "t53-pkg-tgz-bytes")
+		case npmUpstreamPrefix + "/@t53/pkg/-/pkg-1.0.0.tgz":
+			fmt.Fprint(w, "t53-scoped-tgz-bytes")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(up.Close)
+	return up
+}
+
+func (u *npmPrefixUpstream) requests() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.seen...)
+}
+
+// advertisedTarball returns the dist.tarball a packument advertises for one
+// version, as a path on the test server.
+func advertisedTarball(t *testing.T, packument, version string) string {
+	t.Helper()
+	var doc struct {
+		Versions map[string]struct {
+			Dist struct {
+				Tarball string `json:"tarball"`
+			} `json:"dist"`
+		} `json:"versions"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(packument), &doc), packument)
+	tarball := doc.Versions[version].Dist.Tarball
+	require.True(t, strings.HasPrefix(tarball, server(t).URL+"/"), "tarball %q must point at the proxy", tarball)
+	return strings.TrimPrefix(tarball, server(t).URL)
+}
+
+// A proxy whose remote_url carries a path prefix must advertise tarball URLs
+// without it: the tarball request goes back through remote_url, which already
+// ends in the prefix, so keeping it doubled the prefix on the upstream and
+// every download was a 404.
+func TestProxyNpmPathPrefix_RealShape(t *testing.T) {
+	up := newNpmPrefixUpstream(t)
+	createProxyRepo(t, "npm", "npm-prefix-real", up.URL+npmUpstreamPrefix)
+
+	for _, tc := range []struct {
+		pkg, tarball, bytes string
+	}{
+		{"t53-pkg", "/repository/npm-prefix-real/t53-pkg/-/t53-pkg-1.0.0.tgz", "t53-pkg-tgz-bytes"},
+		{"@t53/pkg", "/repository/npm-prefix-real/@t53/pkg/-/pkg-1.0.0.tgz", "t53-scoped-tgz-bytes"},
+	} {
+		t.Run(tc.pkg, func(t *testing.T) {
+			pack := fetchOK(t, "/repository/npm-prefix-real/"+tc.pkg)
+			assert.NotContains(t, pack, up.URL)
+			assert.NotContains(t, pack, "t53-proj", "the remote_url prefix must not reach the client")
+			tarball := advertisedTarball(t, pack, "1.0.0")
+			assert.Equal(t, tc.tarball, tarball)
+			assert.Equal(t, tc.bytes, fetchOK(t, tarball))
+		})
+	}
+
+	for _, uri := range up.requests() {
+		assert.True(t, strings.HasPrefix(uri, npmUpstreamPrefix+"/"), "upstream request outside the prefix: %s", uri)
+		assert.NotContains(t, uri, npmUpstreamPrefix+npmUpstreamPrefix, "prefix doubled on the upstream")
+	}
+}
+
+// The fix only changes the tarball URLs: a prefixed proxy that refuses
+// anonymous reads still answers 401 to an anonymous caller and 403 to a user
+// without a privilege on it, for the packument and the tarball, without
+// reaching the upstream or revealing the package.
+func TestProxyNpmPathPrefix_Authz(t *testing.T) {
+	const repo = "npm-prefix-priv"
+	const user = "npm-prefix-nobody"
+	const password = "npm-prefix-pass-1"
+	up := newNpmPrefixUpstream(t)
+	admin := login(t, "admin", "admin123")
+
+	body := fmt.Sprintf(`{"name":%q,"online":true,"allowAnonymous":false,"proxyConfig":{"remote_url":%q}}`,
+		repo, up.URL+npmUpstreamPrefix)
+	resp := authReq(t, http.MethodPost, "/service/rest/v1/repositories/npm/proxy", strings.NewReader(body), admin)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "create npm proxy: %s", raw)
+	t.Cleanup(func() {
+		del := authReq(t, http.MethodDelete, "/service/rest/v1/repositories/"+repo, nil, admin)
+		del.Body.Close()
+	})
+
+	createUser(t, user, password)
+	t.Cleanup(func() {
+		del := authReq(t, http.MethodDelete, "/service/rest/v1/security/users/"+user, nil, admin)
+		del.Body.Close()
+	})
+	// Same second-granularity tokens_valid_after race as TestSelfChangePassword.
+	_, err := pgtest.Pool(t).Exec(context.Background(),
+		`UPDATE users SET tokens_valid_after = now() - interval '1 minute' WHERE username = $1`, user)
+	require.NoError(t, err)
+	nobody := login(t, user, password)
+
+	for _, p := range []string{
+		"/repository/" + repo + "/t53-pkg",
+		"/repository/" + repo + "/@t53/pkg",
+		"/repository/" + repo + "/t53-pkg/-/t53-pkg-1.0.0.tgz",
+		"/repository/" + repo + "/@t53/pkg/-/pkg-1.0.0.tgz",
+		"/repository/" + repo + npmUpstreamPrefix + "/t53-pkg/-/t53-pkg-1.0.0.tgz",
+	} {
+		for _, tc := range []struct {
+			who  string
+			want int
+			do   func() *http.Response
+		}{
+			{"anonymous", http.StatusUnauthorized, func() *http.Response { return anonReq(t, p) }},
+			{"no privilege", http.StatusForbidden, func() *http.Response { return authReq(t, http.MethodGet, p, nil, nobody) }},
+		} {
+			resp := tc.do()
+			raw, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			assert.Equal(t, tc.want, resp.StatusCode, "%s GET %s: %s", tc.who, p, raw)
+			for _, secret := range []string{`"versions"`, "tgz-bytes", up.URL} {
+				assert.NotContains(t, string(raw), secret, "%s GET %s reveals content", tc.who, p)
+			}
+		}
+	}
+	assert.Empty(t, up.requests(), "a refused read must not reach the upstream")
 }
 
 // ── pypi (pypi.org shape: /simple pages, files on a second host) ─
