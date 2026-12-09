@@ -192,21 +192,8 @@ func (h *Handler) serveGet(c *gin.Context) {
 		return
 	}
 
-	// Index documents are merged across ALL members (member order = priority)
-	// instead of first-non-404: a single member's index would hide the others,
-	// and formats whose "not found" is an empty 200 would shadow every member
-	// behind them (#99).
-	if merger, ok := h.formatRegistry[string(repoDef.Format)].(formats.GroupIndexMerger); ok {
-		if source, isIndex := merger.GroupIndexSourcePath(filePath); isIndex {
-			if validator, ok := merger.(formats.GroupIndexRequestValidator); ok {
-				if err := validator.ValidateGroupIndexRequest(c, filePath); err != nil {
-					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-					return
-				}
-			}
-			h.serveMergedIndex(c, repoDef, members, rule, merger, source, filePath)
-			return
-		}
+	if h.serveIndexRequest(c, repoDef, members, rule, filePath) {
+		return
 	}
 
 	var fault *memberFault
@@ -291,6 +278,30 @@ func (h *Handler) serveGet(c *gin.Context) {
 	c.JSON(http.StatusNotFound, gin.H{
 		"error": fmt.Sprintf("artifact not found in any member of group %q", repoName),
 	})
+}
+
+// serveIndexRequest answers the request when the path is an index document,
+// and reports whether it did. Index documents are merged across ALL members
+// (member order = priority) instead of first-non-404: a single member's index
+// would hide the others, and formats whose "not found" is an empty 200 would
+// shadow every member behind them (#99).
+func (h *Handler) serveIndexRequest(c *gin.Context, repoDef *domain.Repository, members []string, rule *domain.RoutingRule, filePath string) bool {
+	merger, ok := h.formatRegistry[string(repoDef.Format)].(formats.GroupIndexMerger)
+	if !ok {
+		return false
+	}
+	source, isIndex := merger.GroupIndexSourcePath(filePath)
+	if !isIndex {
+		return false
+	}
+	if validator, ok := merger.(formats.GroupIndexRequestValidator); ok {
+		if err := validator.ValidateGroupIndexRequest(c, filePath); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return true
+		}
+	}
+	h.serveMergedIndex(c, repoDef, members, rule, merger, source, filePath)
+	return true
 }
 
 // answerFault answers a group request no member could serve with the first
