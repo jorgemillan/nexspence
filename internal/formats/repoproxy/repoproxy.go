@@ -419,11 +419,25 @@ func servedContentType(cached string, opts ServeOptions) string {
 // connection that answers and then goes silent (idleGuardedTransport, applied
 // to ClientFor(repo) at the transport level) — callers need not wrap it themselves.
 func FetchUpstreamOnce(ctx context.Context, repo *domain.Repository, upstreamPath, rawQuery string, hdr http.Header) (*http.Response, error) {
+	return FetchUpstreamOnceAt(ctx, repo, "", upstreamPath, rawQuery, hdr)
+}
+
+// FetchUpstreamOnceAt is FetchUpstreamOnce with upstreamPath joined to base
+// instead of remote_url — an OCI proxy that reads its remote_url path as the
+// start of the image name joins /v2/<path>/<name>/... to the host root
+// (RootURL). An empty base is remote_url.
+//
+// Credentials, the Bearer flow and the https-to-http rules are decided against
+// remote_url either way, as for any request of this proxy.
+func FetchUpstreamOnceAt(ctx context.Context, repo *domain.Repository, base, upstreamPath, rawQuery string, hdr http.Header) (*http.Response, error) {
 	baseRemote, err := RemoteURL(repo)
 	if err != nil {
 		return nil, err
 	}
-	upstream, err := JoinURL(baseRemote, upstreamPath)
+	if base == "" {
+		base = baseRemote
+	}
+	upstream, err := JoinURL(base, upstreamPath)
 	if err != nil {
 		return nil, err
 	}
@@ -511,7 +525,47 @@ type ServeOptions struct {
 	// The cached copy keeps the upstream's media type; the override applies to
 	// the response only.
 	ContentType string
+	// Attempts, when non-nil, replaces upstreamPath, FallbackUpstreamPath and
+	// OnFallbackUsed with an ordered list of ways to ask the upstream for the
+	// same artifact. It is called on a cache miss only, right before the
+	// upstream is asked: a cache hit never works it out.
+	//
+	// The first attempt that serves the request — a 2xx (not HTML when the
+	// attempt rejects it) or a 304 — is used, and the rest are not tried. When
+	// none serves it, the client gets the last attempt's answer, unless that
+	// one is no registry answer (see RegistryShaped) and an earlier one is.
+	// An attempt that is not served is read (up to 1 MiB) and closed before
+	// the next one goes out, so it holds no connection meanwhile.
+	//
+	// An OCI proxy whose remote_url path may be the start of the image name
+	// asks <host>/v2/<path>/<name>/... first and, while that layout is not
+	// confirmed, today's <remote_url>/v2/<name>/... after it.
+	Attempts func(ctx context.Context) []UpstreamAttempt
 }
+
+// UpstreamAttempt is one way to ask the upstream for an artifact.
+type UpstreamAttempt struct {
+	// Base is the URL Path is joined to. Empty is remote_url. An attempt with
+	// its own Base is reported without the URL's userinfo, and its transport
+	// errors without the URL.
+	Base string
+	// Path is the upstream path, joined with JoinURL.
+	Path string
+	// FallbackPath and OnFallbackUsed are FallbackUpstreamPath and
+	// OnFallbackUsed for this attempt. FallbackPath is joined to remote_url.
+	FallbackPath   string
+	OnFallbackUsed func()
+	// RejectHTML refuses an HTML page as the artifact: a 2xx text/html answer
+	// does not serve the request, and is never cached.
+	RejectHTML bool
+}
+
+// heldAttemptLimit bounds what is kept of an attempt that did not serve the
+// request while the next one runs. Registry error bodies are small.
+const heldAttemptLimit = 1 << 20
+
+// errUpstreamHTML is the failure of an attempt that only got a web page.
+var errUpstreamHTML = errors.New("upstream answered with an HTML page, not a registry response")
 
 // rewriteFor returns the rewrite to apply to a body of the given content
 // type, or nil when none applies: no rewrite was asked for, or the rewrite
@@ -638,7 +692,7 @@ func fetchAndCache(c *gin.Context, d formats.Deps, repo *domain.Repository,
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return nil
 	}
-	upstream, err := JoinURL(baseRemote, upJoin)
+	upstream, attempts, err := upstreamAttempts(ctx, baseRemote, upJoin, opts)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return nil
@@ -661,16 +715,22 @@ func fetchAndCache(c *gin.Context, d formats.Deps, repo *domain.Repository,
 		upstreamMethod = http.MethodGet
 	}
 
-	resp, err := fetchWithFallback(ctx, repo, upstreamMethod, upstream, baseRemote, upHdr, opts)
-	if err != nil {
-		release(outcome{err: err})
-		DispatchProxyError(d, repo.Name, repoRelativePath, upstream, err)
-		if upstreamMiss(c, http.StatusBadGateway) {
-			c.Status(http.StatusNotFound)
-			return nil
-		}
-		c.JSON(http.StatusBadGateway, gin.H{"error": "upstream fetch failed: " + err.Error()})
-		return nil
+	var resp *http.Response
+	var fetched upstreamFetch
+	if attempts == nil {
+		resp, err = fetchWithFallback(ctx, repo, upstreamMethod, upstream, baseRemote, upHdr, opts)
+		fetched = upstreamFetch{url: upstream, err: err, reported: err}
+	} else {
+		resp, fetched = fetchAttempts(ctx, repo, upstreamMethod, baseRemote, upHdr, attempts)
+	}
+	if fetched.err == nil && fetched.rejectHTML && resp.StatusCode >= 200 && resp.StatusCode <= 299 && IsHTMLResponse(resp.Header) {
+		// A web page is no artifact: nothing is cached, and the member that
+		// could not answer is a miss inside a group.
+		_ = resp.Body.Close()
+		fetched.err, fetched.reported = errUpstreamHTML, errUpstreamHTML
+	}
+	if fetched.err != nil {
+		return upstreamFetchFailed(c, d, repo, repoRelativePath, fetched, release)
 	}
 	defer func() {
 		if rewrite != nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -702,6 +762,159 @@ func fetchAndCache(c *gin.Context, d formats.Deps, repo *domain.Repository,
 	}
 
 	return storeAndServeResponse(c, d, repo, repoRelativePath, defaultContentType, coords, resp, opts, release)
+}
+
+// upstreamFetch is how a cache miss went upstream: the URL a failure is
+// reported against, the error, what the client and the failure record are told
+// about it, and whether an HTML page is refused as the artifact.
+type upstreamFetch struct {
+	url        string
+	err        error
+	reported   error
+	rejectHTML bool
+}
+
+// upstreamFetchFailed answers a cache miss whose upstream gave nothing to
+// serve: 502, or a miss inside a group.
+func upstreamFetchFailed(c *gin.Context, d formats.Deps, repo *domain.Repository, repoRelativePath string,
+	fetched upstreamFetch, release func(...outcome),
+) error {
+	release(outcome{err: fetched.err})
+	DispatchProxyError(d, repo.Name, repoRelativePath, fetched.url, fetched.reported)
+	if upstreamMiss(c, http.StatusBadGateway) {
+		c.Status(http.StatusNotFound)
+		return nil
+	}
+	c.JSON(http.StatusBadGateway, gin.H{"error": "upstream fetch failed: " + fetched.reported.Error()})
+	return nil
+}
+
+// builtAttempt is an UpstreamAttempt with its URL joined.
+type builtAttempt struct {
+	UpstreamAttempt
+	url string
+}
+
+// upstreamAttempts joins the upstream URL of a cache miss. Without
+// opts.Attempts it is the one URL the miss has always gone to, and attempts is
+// nil. With them, each attempt's URL is joined. A URL that cannot be built
+// fails before any request.
+func upstreamAttempts(ctx context.Context, baseRemote, upJoin string, opts ServeOptions) (string, []builtAttempt, error) {
+	if opts.Attempts == nil {
+		upstream, err := JoinURL(baseRemote, upJoin)
+		return upstream, nil, err
+	}
+	attempts := opts.Attempts(ctx)
+	if len(attempts) == 0 {
+		// Nothing to try differently: today's request.
+		attempts = []UpstreamAttempt{{Path: upJoin}}
+	}
+	built := make([]builtAttempt, 0, len(attempts))
+	for _, a := range attempts {
+		base := a.Base
+		if base == "" {
+			base = baseRemote
+		}
+		u, err := JoinURL(base, a.Path)
+		if err != nil {
+			return "", nil, err
+		}
+		built = append(built, builtAttempt{UpstreamAttempt: a, url: u})
+	}
+	return "", built, nil
+}
+
+// report is how a failure of this attempt is told. An attempt with its own
+// base names its URL without userinfo and its error without the URL;
+// remote_url's attempt reports as every proxy request does.
+func (a builtAttempt) report(err error) upstreamFetch {
+	f := upstreamFetch{url: a.url, err: err, reported: err, rejectHTML: a.RejectHTML}
+	if a.Base == "" {
+		return f
+	}
+	if u, perr := url.Parse(a.url); perr == nil {
+		u.User = nil
+		f.url = u.String()
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		f.reported = ue.Err
+	}
+	return f
+}
+
+// attemptServes reports whether an answer serves the request.
+func attemptServes(resp *http.Response, rejectHTML bool) bool {
+	if resp.StatusCode == http.StatusNotModified {
+		return true
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return false
+	}
+	return !rejectHTML || !IsHTMLResponse(resp.Header)
+}
+
+// heldAttempt is an attempt that did not serve the request.
+type heldAttempt struct {
+	builtAttempt
+	resp   *http.Response
+	err    error
+	shaped bool
+}
+
+// fetchAttempts asks the upstream each way in turn; see ServeOptions.Attempts.
+func fetchAttempts(ctx context.Context, repo *domain.Repository, method, baseRemote string, hdr http.Header,
+	attempts []builtAttempt,
+) (*http.Response, upstreamFetch) {
+	held := make([]heldAttempt, 0, len(attempts))
+	for i, a := range attempts {
+		if i > 0 {
+			NoteOCIPathRetry(ctx, repo)
+		}
+		resp, err := fetchWithFallback(ctx, repo, method, a.url, baseRemote, hdr,
+			ServeOptions{FallbackUpstreamPath: a.FallbackPath, OnFallbackUsed: a.OnFallbackUsed})
+		if err == nil && attemptServes(resp, a.RejectHTML) {
+			return resp, a.report(nil)
+		}
+		h := heldAttempt{builtAttempt: a, resp: resp, err: err}
+		if resp != nil && len(attempts) > 1 {
+			var body []byte
+			if i < len(attempts)-1 {
+				body = HoldUpstreamResponse(resp, heldAttemptLimit)
+			} else {
+				body = peekUpstreamBody(resp, heldAttemptLimit)
+			}
+			h.shaped = RegistryShaped(resp.StatusCode, resp.Header, body)
+		}
+		held = append(held, h)
+	}
+	last := held[len(held)-1]
+	chosen := last
+	if !last.shaped {
+		for _, h := range held[:len(held)-1] {
+			if h.shaped {
+				chosen = h
+				break
+			}
+		}
+	}
+	if chosen.resp != last.resp && last.resp != nil {
+		_ = last.resp.Body.Close()
+	}
+	return chosen.resp, chosen.report(chosen.err)
+}
+
+// peekUpstreamBody reads up to limit bytes of resp's body and leaves the body
+// whole: what was read, then the rest, still from the connection.
+func peekUpstreamBody(resp *http.Response, limit int64) []byte {
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	resp.Body = peekedBody{Reader: io.MultiReader(bytes.NewReader(head), resp.Body), Closer: resp.Body}
+	return head
+}
+
+type peekedBody struct {
+	io.Reader
+	io.Closer
 }
 
 // upstreamMissesName reports whether an upstream status means "I do not host
