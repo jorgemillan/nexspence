@@ -10,16 +10,21 @@ package integration
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/nexspence-oss/nexspence/internal/testutil/pgtest"
 )
 
 // createProxyRepo creates a proxy repository of the given format through the
@@ -582,4 +587,174 @@ func TestProxyOCI_PrivateACR_RealShape(t *testing.T) {
 	wresp := registryReq(t, http.MethodGet, "/v2/acr-wrongpw/team/app/manifests/1.0", "", nil, token)
 	wresp.Body.Close()
 	assert.Equal(t, http.StatusUnauthorized, wresp.StatusCode)
+}
+
+// ── Docker proxy with a path in remote_url (spec 54) ────────────────────────
+
+// newFakeGAR is a registry with Google Artifact Registry's shape: images live
+// at the host root under /v2/<project>/<repo>/<name>/, and the repository's
+// own path, <host>/<project>/<repo>/v2/..., redirects to a web page on another
+// host. It records every path it is asked for.
+func newFakeGAR(t *testing.T, project string, manifest, blob []byte) (*httptest.Server, func() []string) {
+	t.Helper()
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<html><body>Artifact Registry</body></html>"))
+	}))
+	t.Cleanup(page.Close)
+
+	var mu sync.Mutex
+	var seen []string
+	images := "/v2/" + project + "/app/"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.URL.Path)
+		mu.Unlock()
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/"+project+"/v2/"):
+			http.Redirect(w, r, page.URL+"/artifacts", http.StatusFound)
+		case r.URL.Path == images+"manifests/1.0", r.URL.Path == images+"manifests/2.0":
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			_, _ = w.Write(manifest)
+		case r.URL.Path == images+"blobs/"+sha256Digest(blob):
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(blob)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seen...)
+	}
+}
+
+// createDockerGroup creates a docker group over members through the real API.
+func createDockerGroup(t *testing.T, name string, anonymous bool, members ...string) {
+	t.Helper()
+	token := login(t, "admin", "admin123")
+	list, _ := json.Marshal(members)
+	body := fmt.Sprintf(`{"name":%q,"online":true,"allowAnonymous":%t,"formatConfig":{"member_names":%s}}`, name, anonymous, list)
+	resp := authReq(t, http.MethodPost, "/service/rest/v1/repositories/docker/group", strings.NewReader(body), token)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.Equal(t, http.StatusCreated, resp.StatusCode, "create %s: %s", name, raw)
+	t.Cleanup(func() {
+		d := authReq(t, http.MethodDelete, "/service/rest/v1/repositories/"+name, nil, token)
+		d.Body.Close()
+	})
+}
+
+// A proxy of a GAR repository — remote_url <host>/<project>/<repo> — is pulled
+// with short names, by itself and through a group with a hosted repository:
+// the upstream is asked for /v2/<project>/<repo>/<name>/..., never for
+// <project>/<repo>/v2/<name>/... (CA3).
+func TestProxyOCI_PathPrefix_RealShape(t *testing.T) {
+	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}`)
+	blob := []byte("gar-layer-bytes")
+	gar, requests := newFakeGAR(t, "t54-proj/t54-repo", manifest, blob)
+	token := login(t, "admin", "admin123")
+	createProxyRepo(t, "docker", "oci-prefix-real", gar.URL+"/t54-proj/t54-repo")
+	createDockerHosted(t, "oci-prefix-hosted", token)
+	createDockerGroup(t, "oci-prefix-group", false, "oci-prefix-real", "oci-prefix-hosted")
+
+	pull := func(path string, want []byte) {
+		t.Helper()
+		resp := registryReq(t, http.MethodGet, path, "", nil, token)
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode, "%s: %s", path, got)
+		assert.Equal(t, want, got, path)
+	}
+	pull("/v2/oci-prefix-real/app/manifests/1.0", manifest)
+	pull("/v2/oci-prefix-real/app/blobs/"+sha256Digest(blob), blob)
+	pull("/v2/oci-prefix-group/app/manifests/2.0", manifest)
+	pull("/v2/oci-prefix-group/app/blobs/"+sha256Digest(blob), blob)
+
+	for _, p := range requests() {
+		assert.False(t, strings.HasPrefix(p, "/t54-proj/t54-repo/v2/app/"), "asked the repository path for an image: %s", p)
+	}
+	assert.Contains(t, requests(), "/v2/t54-proj/t54-repo/app/manifests/1.0")
+	assert.Contains(t, requests(), "/v2/t54-proj/t54-repo/app/manifests/2.0")
+}
+
+// Who may pull, and what may never leave, is decided before the proxy works
+// out its upstream's layout: no request reaches the upstream — its probe
+// included — for an anonymous caller, a user without the privilege, a write,
+// a read-only token's write, or a name with a dot segment (CR11, CR14, CR20).
+func TestProxyOCI_PathPrefix_Authz(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(up.Close)
+
+	admin := login(t, "admin", "admin123")
+	createProxyRepo(t, "docker", "oci-prefix-authz", up.URL+"/t54-proj/t54-repo")
+	createDockerGroup(t, "oci-prefix-authz-group", false, "oci-prefix-authz")
+
+	// A user with no privilege on either repository.
+	const user = "oci-prefix-noaccess"
+	body := `{"userId":"` + user + `","emailAddress":"` + user + `@test.local","password":"noAccess123!","status":"active","roles":[]}`
+	created := authReq(t, http.MethodPost, "/service/rest/v1/security/users", strings.NewReader(body), admin)
+	created.Body.Close()
+	require.Equal(t, http.StatusCreated, created.StatusCode)
+	t.Cleanup(func() {
+		d := authReq(t, http.MethodDelete, "/service/rest/v1/security/users/"+user, nil, admin)
+		d.Body.Close()
+	})
+	_, err := pgtest.Pool(t).Exec(context.Background(),
+		`UPDATE users SET tokens_valid_after = now() - interval '1 minute' WHERE username = $1`, user)
+	require.NoError(t, err)
+	noAccess := login(t, user, "noAccess123!")
+
+	code, readOnly := mintToken(t, admin, fmt.Sprintf(`{"name":"oci-prefix-read-%d","scopes":["read"]}`, time.Now().UnixNano()))
+	require.Equal(t, http.StatusCreated, code)
+
+	status := func(method, path, token string) int {
+		t.Helper()
+		var resp *http.Response
+		if token == "" {
+			req, err := http.NewRequest(method, server(t).URL+path, nil)
+			require.NoError(t, err)
+			resp, err = http.DefaultClient.Do(req)
+			require.NoError(t, err)
+		} else {
+			resp = registryReq(t, method, path, "application/vnd.oci.image.manifest.v1+json", []byte(`{}`), token)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	blobRef := "blobs/sha256:" + strings.Repeat("a", 64)
+	for _, repo := range []string{"oci-prefix-authz", "oci-prefix-authz-group"} {
+		for _, ref := range []string{"manifests/1.0", blobRef} {
+			p := "/v2/" + repo + "/app/" + ref
+			assert.Equal(t, http.StatusUnauthorized, status(http.MethodGet, p, ""), "anonymous %s", p)
+			assert.Equal(t, http.StatusForbidden, status(http.MethodGet, p, noAccess), "no privilege %s", p)
+		}
+	}
+	for _, ref := range []string{"manifests/1.0", blobRef} {
+		p := "/v2/oci-prefix-authz/app/" + ref
+		for _, method := range []string{http.MethodPut, http.MethodDelete} {
+			assert.Equal(t, http.StatusMethodNotAllowed, status(method, p, admin), "admin %s %s", method, p)
+			assert.Equal(t, http.StatusForbidden, status(method, p, readOnly), "read-only token %s %s", method, p)
+		}
+	}
+	for _, name := range []string{"a/%2e%2e/b", "%252e%252e/x", "../other"} {
+		p := "/v2/oci-prefix-authz/" + name + "/manifests/1.0"
+		assert.Equal(t, http.StatusBadRequest, status(http.MethodGet, p, admin), p)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Zero(t, hits, "nothing reached the upstream, the layout probe included")
 }
