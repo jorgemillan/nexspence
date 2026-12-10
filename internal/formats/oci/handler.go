@@ -582,6 +582,10 @@ func (h *Handler) handleBlobs(c *gin.Context, repoName, imageName, digest string
 	switch c.Request.Method {
 	case http.MethodGet, http.MethodHead:
 		if repo != nil && repo.Type == domain.TypeProxy {
+			if !proxyNameAllowed(c, repo, imageName) {
+				dockerError(c, http.StatusBadRequest, "NAME_INVALID", "invalid repository name")
+				return
+			}
 			cachePath := blobPath(imageName, digest)
 			// Upstream OCI path: /v2/{image}/blobs/{digest}
 			upImage := resolveUpstreamImage(repo, imageName)
@@ -598,6 +602,14 @@ func (h *Handler) handleBlobs(c *gin.Context, repoName, imageName, digest string
 				// Docker Hub official image under "library/" (#757).
 				opts.FallbackUpstreamPath = "/v2/" + upImage.fallback + "/blobs/" + digest
 				opts.OnFallbackUsed = func() { upImage.learn(imageName) }
+			}
+			if _, ok := repoproxy.OCIPathPrefix(repo); ok {
+				// The remote_url path may be the start of the image name. That
+				// is worked out on a cache miss only: a cached blob never
+				// probes the upstream.
+				opts.Attempts = func(ctx context.Context) []repoproxy.UpstreamAttempt {
+					return blobAttempts(resolveUpstreamRoute(ctx, repo, imageName, upImage), imageName, digest)
+				}
 			}
 			if err := repoproxy.ServeGETWithOptions(c, h.deps, repo, cachePath, upPath, coords, "application/octet-stream", 0, opts); err != nil {
 				dockerError(c, http.StatusBadGateway, "UNKNOWN", err.Error())
@@ -620,6 +632,31 @@ func (h *Handler) handleBlobs(c *gin.Context, repoName, imageName, digest string
 	default:
 		c.Status(http.StatusMethodNotAllowed)
 	}
+}
+
+// blobAttempts are the ways to ask the upstream for a blob under route. With
+// the path in front of the API it is today's one request, "library/"
+// fallback included. With the path as the start of the image name, an HTML
+// page is never a layer, and while that layout is provisional today's request
+// follows; a blob decides no layout (R13).
+func blobAttempts(route upstreamImage, image, digest string) []repoproxy.UpstreamAttempt {
+	if !route.mode.Prefixed() {
+		return []repoproxy.UpstreamAttempt{blobAttempt(route, image, digest, false)}
+	}
+	attempts := []repoproxy.UpstreamAttempt{blobAttempt(route, image, digest, true)}
+	if route.retry != nil {
+		attempts = append(attempts, blobAttempt(*route.retry, image, digest, true))
+	}
+	return attempts
+}
+
+func blobAttempt(form upstreamImage, image, digest string, rejectHTML bool) repoproxy.UpstreamAttempt {
+	attempt := repoproxy.UpstreamAttempt{Base: form.base, Path: "/v2/" + form.primary + "/blobs/" + digest, RejectHTML: rejectHTML}
+	if form.fallback != "" {
+		attempt.FallbackPath = "/v2/" + form.fallback + "/blobs/" + digest
+		attempt.OnFallbackUsed = func() { form.learn(image) }
+	}
+	return attempt
 }
 
 func (h *Handler) pullBlob(c *gin.Context, repoName, imageName, digest string) {
