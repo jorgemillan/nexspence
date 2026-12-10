@@ -133,32 +133,115 @@ func (h *Handler) handleReferrers(c *gin.Context, repoName, imageName, subjectDi
 // not an index, is a failure to look, and a failure to look must never be
 // reported as an absence: a policy gate reads an empty index as "unsigned".
 func (h *Handler) proxyReferrers(c *gin.Context, repo *domain.Repository, imageName, subjectDigest string) {
+	if !proxyNameAllowed(c, repo, imageName) {
+		dockerError(c, http.StatusBadRequest, "NAME_INVALID", "invalid repository name")
+		return
+	}
+	ctx := c.Request.Context()
 	// The upstream may know this image under another name — a Docker Hub
-	// official image under "library/" (#757).
-	upImage := resolveUpstreamImage(repo, imageName)
+	// official image under "library/" (#757) — or under the remote_url path
+	// (resolveUpstreamRoute).
+	route := resolveUpstreamRoute(ctx, repo, imageName, resolveUpstreamImage(repo, imageName))
 	// What the failure record names is the path on THIS side, as every other
 	// DispatchProxyError caller does; the upstream side travels in the separate
 	// upstream argument.
 	repoPath := referrersPath(imageName, subjectDigest)
-	hdr := http.Header{"Accept": []string{mediaTypeImageIndex}}
 	// The query goes as its own argument: JoinURL escapes everything it is given
 	// as a path, so a "?" glued on would reach upstream as %3F and the
 	// artifactType filter would silently never be applied.
 	//
 	// Only artifactType is forwarded; the client's pagination is dropped. See
 	// upstreamQuery.
-	resp, _, err := fetchUpstreamForImage(c.Request.Context(), repo, upImage, imageName,
-		"/referrers/"+subjectDigest, upstreamQuery(c), hdr)
+	query := upstreamQuery(c)
+	judge := route.retry != nil
+	got := referrersAttempt(ctx, repo, imageName, subjectDigest, query, route, judge)
+	if route.retry != nil && !got.served() {
+		// The image-name layout is provisional and did not list the referrers —
+		// a 404 included, which may only mean "not under this name". Today's
+		// request is tried once, and decides no layout (R13).
+		repoproxy.NoteOCIPathRetry(ctx, repo)
+		today := referrersAttempt(ctx, repo, imageName, subjectDigest, query, *route.retry, judge)
+		if today.served() || !got.shaped || today.shaped {
+			got = today
+		}
+	}
+	h.relayReferrers(c, repo, repoPath, got)
+}
+
+// referrersFetch is one way of asking the upstream for the referrers, and its
+// answer, read.
+type referrersFetch struct {
+	resp *http.Response
+	// body is the first maxReferrersBytes+1 bytes of a 200; readErr is why it
+	// could not be read whole.
+	body    []byte
+	readErr error
+	// err is a request that got no answer; reported is what the client and
+	// the failure record are told about it.
+	err, reported error
+	// upstream is the URL a failure is recorded against.
+	upstream string
+	// shaped reports a registry's answer (repoproxy.RegistryShaped).
+	shaped bool
+}
+
+// served reports whether the answer lists the referrers.
+func (f *referrersFetch) served() bool {
+	return f.err == nil && f.resp.StatusCode == http.StatusOK && f.readErr == nil &&
+		len(f.body) <= maxReferrersBytes && looksLikeIndex(f.body)
+}
+
+// referrersAttempt asks the upstream for the referrers under form, and reads
+// the answer: a 200 whole (up to the limit), any other only when judge asks
+// whether it comes from a registry. An attempt in the image-name layout
+// reports its failures without remote_url's userinfo or the raw *url.Error.
+func referrersAttempt(ctx context.Context, repo *domain.Repository, imageName, subjectDigest, query string,
+	form upstreamImage, judge bool,
+) *referrersFetch {
+	hdr := http.Header{"Accept": []string{mediaTypeImageIndex}}
+	resp, _, err := fetchUpstreamForImage(ctx, repo, form, imageName, "/referrers/"+subjectDigest, query, hdr)
+	f := &referrersFetch{err: err, reported: err}
 	if err != nil {
+		var ue *url.Error
+		if form.base != "" && errors.As(err, &ue) {
+			f.reported = ue.Err
+		}
+		return f
+	}
+	defer func() { _ = resp.Body.Close() }()
+	f.resp = resp
+	f.upstream = upstreamURLOf(resp)
+	if form.base != "" {
+		if u, perr := url.Parse(f.upstream); perr == nil {
+			u.User = nil
+			f.upstream = u.String()
+		}
+	}
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		f.body, f.readErr = io.ReadAll(io.LimitReader(resp.Body, maxReferrersBytes+1))
+	case judge:
+		head, _ := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes))
+		f.shaped = repoproxy.RegistryShaped(resp.StatusCode, resp.Header, head)
+	}
+	return f
+}
+
+// relayReferrers answers the client from the upstream's answer. An empty index
+// is reserved for the answers that genuinely mean "this registry holds no
+// referrers information for that subject" — 404, 405 and 501, i.e. an upstream
+// with no referrers API. Every other outcome is a failure to look, and a
+// failure to look must never be reported as an absence.
+func (h *Handler) relayReferrers(c *gin.Context, repo *domain.Repository, repoPath string, got *referrersFetch) {
+	if got.err != nil {
 		// No response at all: DNS failure, refused connection, TLS error, timeout,
 		// the SSRF guard, or a proxy_config that cannot even produce a URL. The
 		// upstream URL is unknown here, so the record carries the path alone.
 		h.upstreamUnusable(c, repo, repoPath, "", "UNKNOWN",
-			fmt.Sprintf("could not reach the upstream registry to list referrers: %v", err))
+			fmt.Sprintf("could not reach the upstream registry to list referrers: %v", got.reported))
 		return
 	}
-	defer func() { _ = resp.Body.Close() }()
-
+	resp := got.resp
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
@@ -172,32 +255,32 @@ func (h *Handler) proxyReferrers(c *gin.Context, repo *domain.Repository, imageN
 		// upstream refusal into an empty index would let a policy gate read a
 		// proxy's missing or rejected credentials as proof that an image is
 		// unsigned — the one direction this endpoint must never fail in.
-		h.upstreamRefused(c, repo, repoPath, upstreamURLOf(resp), resp.StatusCode)
+		h.upstreamRefused(c, repo, repoPath, got.upstream, resp.StatusCode)
 		return
 	default:
 		code := "UNKNOWN"
 		if resp.StatusCode == http.StatusTooManyRequests {
 			code = "TOOMANYREQUESTS"
 		}
-		h.upstreamUnusable(c, repo, repoPath, upstreamURLOf(resp), code, fmt.Sprintf(
+		h.upstreamUnusable(c, repo, repoPath, got.upstream, code, fmt.Sprintf(
 			"upstream registry answered the referrers request with %d %s: proxy repository %q could not list "+
 				"referrers, so this is an upstream failure and not an absence of referrers",
 			resp.StatusCode, http.StatusText(resp.StatusCode), repo.Name))
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReferrersBytes+1))
-	if err != nil {
+	if got.readErr != nil {
 		// A body that died mid-read is a truncated list, which can only ever
 		// under-report — the same direction as the size cap below.
-		h.upstreamUnusable(c, repo, repoPath, upstreamURLOf(resp), "UNKNOWN", fmt.Sprintf(
-			"upstream referrers index for %q could not be read whole: %v", repo.Name, err))
+		h.upstreamUnusable(c, repo, repoPath, got.upstream, "UNKNOWN", fmt.Sprintf(
+			"upstream referrers index for %q could not be read whole: %v", repo.Name, got.readErr))
 		return
 	}
+	body := got.body
 	if len(body) > maxReferrersBytes {
 		// A list too large to read whole can only ever under-report referrers, so
 		// it is an error for the same reason a refusal is.
-		h.upstreamUnusable(c, repo, repoPath, upstreamURLOf(resp), "TOOBIG", fmt.Sprintf(
+		h.upstreamUnusable(c, repo, repoPath, got.upstream, "TOOBIG", fmt.Sprintf(
 			"upstream referrers index for %q exceeds the %d byte limit and cannot be served complete",
 			repo.Name, maxReferrersBytes))
 		return
@@ -205,7 +288,7 @@ func (h *Handler) proxyReferrers(c *gin.Context, repo *domain.Repository, imageN
 	if !looksLikeIndex(body) {
 		// A 200 carrying an error page or a captive portal's HTML means we never
 		// reached a registry, so we learned nothing about this subject.
-		h.upstreamUnusable(c, repo, repoPath, upstreamURLOf(resp), "UNKNOWN", fmt.Sprintf(
+		h.upstreamUnusable(c, repo, repoPath, got.upstream, "UNKNOWN", fmt.Sprintf(
 			"upstream answered the referrers request for %q with 200 but the body is not an image index, "+
 				"so no registry was reached", repo.Name))
 		return
