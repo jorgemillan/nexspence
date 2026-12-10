@@ -166,6 +166,84 @@ Nexspence applies the same fix Docker does: the short name is tried first, and
 the `library/` form is used when the upstream does not know the short one. So
 `docker pull localhost:8081/docker-proxy/nginx:latest` works.
 
+### A path in `remote_url`
+
+A path at the end of a proxy's `remote_url` means one of two things, and the
+URL alone does not say which:
+
+- **The registry is served under the path.** Artifactory's path method
+  (`https://artifactory.example.com/artifactory/api/docker/docker-remote`),
+  Nexus (`https://nexus.example.com/repository/docker-hosted`), another
+  Nexspence, or nginx in front of a registry answer the whole API at
+  `<remote_url>/v2/...`. This is how `remote_url` has always been read, and
+  these proxies keep working as before.
+- **The path is the start of the image name.** Google Artifact Registry is a
+  registry at the host root whose image names start with the project and the
+  repository: `europe-docker.pkg.dev/my-project/my-repo/app` is the image
+  `my-project/my-repo/app` at `https://europe-docker.pkg.dev`.
+
+So a proxy of an Artifact Registry repository can point at it and be pulled
+with short names:
+
+```bash
+curl -u admin:admin123 -X POST \
+  http://localhost:8081/service/rest/v1/repositories/docker/proxy \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"name\": \"gar-proxy\",
+    \"online\": true,
+    \"allowAnonymous\": false,
+    \"blobStoreId\": \"${BLOB_STORE_ID}\",
+    \"proxyConfig\": { \"remote_url\": \"https://REGION-docker.pkg.dev/PROJECT/REPO\" }
+  }"
+
+# pulls REGION-docker.pkg.dev/PROJECT/REPO/app:1.0
+docker pull localhost:8081/gar-proxy/app:1.0
+```
+
+A proxy of the host alone (`remote_url` `https://REGION-docker.pkg.dev`) still
+works as well, with the long name:
+`docker pull localhost:8081/gar-host/PROJECT/REPO/app:1.0`.
+
+**How the proxy tells the two apart.** The first request that has to go to the
+upstream — never one served from the cache — first asks `<remote_url>/v2/`. That
+request follows redirects like any request of the proxy, and the proxy's
+credential only goes to the `remote_url` host. A registry's answer there (`200`
+or `401` with `Docker-Distribution-API-Version`, a `Bearer` or `Basic`
+challenge, or a `200` that is not a web page) means the path is in front of the
+API. Anything else — a `404`, a `403`, or a redirect to a web page, which is what
+Artifact Registry answers — means the path is the start of the image name, and
+the proxy asks for `<host>/v2/PROJECT/REPO/<image>/...`.
+
+That second reading is **provisional** until a manifest is served that way:
+
+- A request it does not serve is tried once more with the path in front, and a
+  manifest served that way settles the proxy on the path in front.
+- An upstream that serves its images under the path but does not answer
+  `<remote_url>/v2/` like a registry (a reverse proxy that only forwards image
+  paths, say) costs one extra request on its first pull, and nothing after it.
+- When neither way serves the request, the client gets the registry's own
+  answer — for Artifact Registry, its `404 MANIFEST_UNKNOWN` — never the web
+  page, and no web page is cached as a layer.
+
+What the proxy learns is kept in memory, per `remote_url` and per process:
+
+- There is one probe per `remote_url`. Repositories with the same `remote_url`
+  share the answer, and changing a repository's credentials does not probe
+  again.
+- Changing `remote_url` probes again on the next request, without a restart.
+- A restart forgets it, and each node of a cluster finds out on its own.
+- A probe that gets no answer (a network error, a `5xx`, a `429`, or nothing in
+  10 seconds) decides nothing: that request uses the path in front, as before,
+  and the next probe waits 30 seconds.
+
+A `remote_url` without a path, or whose path has a `.` or `..` segment, a query
+or a fragment, is never probed and works exactly as before. A Docker Hub proxy
+with a path does not apply the `library/` fallback to the image-name form.
+
+Each detection, confirmation and retry is logged with the repository, scheme,
+host, path, mode and HTTP status — never the credential.
+
 ## 5. The `docker` and `oci` format labels
 
 One implementation, two labels:
@@ -243,6 +321,7 @@ authenticate rather than told it may not.
 | `403 Forbidden` on pull | Anonymous access disabled and no credentials were sent | `docker login`, or enable `allowAnonymous` for read-only use |
 | `405 Method Not Allowed` | Pushing into a proxy repository | Proxy repositories are read-only |
 | `401 insufficient_scope` from the upstream | Official image short name not resolved | Use the `library/` form, or rely on the built-in fallback |
+| `manifest unknown` from a proxy with a path in `remote_url` | The image is not where that layout puts it, or the probe got no answer | Check the proxy's log lines for the detected mode; see "A path in `remote_url`" in section 4 |
 | `blob unknown` on push | The blob was never uploaded | Let the client complete the upload session; do not reuse an expired upload URL |
 | `429 Too Many Requests` | The rate limit is per client address | See the rate-limit settings in `config.yaml.example` |
 | Helm push fails with `401` | `helm registry login` was not run, or used a different host | Log in to the exact host and port you push to |
