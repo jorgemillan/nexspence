@@ -1,10 +1,13 @@
 package oci
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +28,10 @@ import (
 func (h *Handler) proxyManifest(c *gin.Context, repo *domain.Repository, image, ref string) error {
 	if strings.Contains(ref, ":") && (!validDigest(ref) || !strings.HasPrefix(ref, "sha256:")) {
 		dockerError(c, http.StatusBadRequest, "DIGEST_INVALID", "invalid manifest digest")
+		return nil
+	}
+	if !proxyNameAllowed(c, repo, image) {
+		dockerError(c, http.StatusBadRequest, "NAME_INVALID", "invalid repository name")
 		return nil
 	}
 	ctx := c.Request.Context()
@@ -52,8 +59,10 @@ func (h *Handler) proxyManifest(c *gin.Context, repo *domain.Repository, image, 
 	if err != nil {
 		return err
 	}
-	// Network verification must not retain an advisory-lock connection.
-	if repairErr != nil && !h.manifestAvailableUpstream(ctx, repo, upImage, cached.ContentType, body) {
+	// Network verification must not retain an advisory-lock connection. The
+	// layout of a remote_url path is only worked out now that the upstream is
+	// needed; a provisional one is checked both ways and decided by neither.
+	if repairErr != nil && !h.manifestAvailableUpstream(ctx, repo, resolveUpstreamRoute(ctx, repo, image, upImage), cached.ContentType, body) {
 		return repairErr
 	}
 	compatible := cached != nil && acceptsManifest(manifestAccept(c), cached.ContentType)
@@ -71,19 +80,19 @@ func (h *Handler) proxyManifest(c *gin.Context, repo *domain.Repository, image, 
 		hdr.Set("If-Modified-Since", cached.LastModified.UTC().Format(http.TimeFormat))
 	}
 	// The upstream may know this image under another name — a Docker Hub
-	// official image under "library/" (#757). The short name is tried first;
-	// the "library/" form only when the upstream does not know it.
-	upPath := "/v2/" + upImage.primary + "/manifests/" + ref
-	resp, upImage, err := fetchUpstreamForImage(ctx, repo, upImage, image, "/manifests/"+ref, "", hdr)
-	if err != nil {
-		repoproxy.DispatchProxyError(h.deps, repo.Name, manifestPath(image, ref), upPath, err)
+	// official image under "library/" (#757) — or under the remote_url path
+	// (resolveUpstreamRoute).
+	fetched := h.fetchManifestUpstream(ctx, repo, image, ref, resolveUpstreamRoute(ctx, repo, image, upImage), hdr, compatible)
+	defer fetched.close()
+	if fetched.err != nil {
+		repoproxy.DispatchProxyError(h.deps, repo.Name, manifestPath(image, ref), fetched.upPath, fetched.reported)
 		if compatible {
 			h.respondManifest(c, repo, image, ref, cached, body)
 			return nil
 		}
-		return fmt.Errorf("fetch manifest: %w", err)
+		return fmt.Errorf("fetch manifest: %w", fetched.reported)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	resp := fetched.resp
 	if resp.StatusCode == http.StatusNotModified && compatible {
 		if err := h.withManifestLock(ctx, repo, image, ref, func(ctx context.Context) error {
 			current, err := h.deps.Assets.GetByPath(ctx, repo.Name, manifestPath(image, ref))
@@ -104,9 +113,120 @@ func (h *Handler) proxyManifest(c *gin.Context, repo *domain.Repository, image, 
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return h.manifestUpstreamStatus(c, repo, image, ref, resp, cached, body, compatible)
+		return h.manifestUpstreamStatus(c, repo, image, ref, fetched.statusPath, resp, cached, body, compatible)
 	}
-	return h.serveFetchedManifest(ctx, c, repo, image, upImage, ref, resp)
+	if fetched.spoolErr != nil {
+		return fetched.spoolErr
+	}
+	return h.storeFetchedManifest(ctx, c, repo, image, fetched.upImage, ref, fetched.body, fetched.ct)
+}
+
+// manifestFetch is one way of asking the upstream for a manifest, and its
+// answer.
+type manifestFetch struct {
+	resp *http.Response
+	// body and ct are the spooled, verified manifest of a 200.
+	body *manifestBody
+	ct   string
+	// spoolErr is why a 200 cannot be served as this manifest: a web page,
+	// a truncated or unparsable body, another digest.
+	spoolErr error
+	// err is a request that got no answer; reported is what the client and
+	// the failure record are told about it.
+	err, reported error
+	// upImage is the name and layout that answered.
+	upImage upstreamImage
+	// upPath and statusPath are the upstream paths a failure is recorded
+	// against: for remote_url's own layout, what they have always been.
+	upPath, statusPath string
+	// shaped reports a registry's answer (repoproxy.RegistryShaped).
+	shaped bool
+}
+
+// served reports whether the answer serves the request: a verified manifest,
+// or a 304 the cached copy can answer.
+func (f *manifestFetch) served(compatible bool) bool {
+	if f.err != nil {
+		return false
+	}
+	if f.resp.StatusCode == http.StatusNotModified {
+		return compatible
+	}
+	return f.resp.StatusCode == http.StatusOK && f.spoolErr == nil
+}
+
+func (f *manifestFetch) close() {
+	f.body.Close()
+}
+
+// fetchManifestUpstream asks the upstream for the manifest the way route
+// says. While the image-name layout is provisional and does not serve the
+// request, today's request is tried once: the layout is confirmed by a
+// manifest served the first way, and settled on today's by one served the
+// second. When neither serves it, the registry's answer is preferred over one
+// that is not; between two alike, today's — what the client always got. Each
+// attempt is read and let go (manifestAttempt) before the next goes out.
+func (h *Handler) fetchManifestUpstream(ctx context.Context, repo *domain.Repository, image, ref string,
+	route upstreamImage, hdr http.Header, compatible bool,
+) *manifestFetch {
+	first := manifestAttempt(ctx, repo, image, ref, route, hdr)
+	if route.retry == nil {
+		return first
+	}
+	if first.served(compatible) {
+		repoproxy.ConfirmOCIPathPrefix(ctx, repo)
+		return first
+	}
+	repoproxy.NoteOCIPathRetry(ctx, repo)
+	second := manifestAttempt(ctx, repo, image, ref, *route.retry, hdr)
+	if second.served(compatible) {
+		repoproxy.SettleOCIPathFront(ctx, repo)
+		first.close()
+		return second
+	}
+	if first.shaped && !second.shaped {
+		second.close()
+		return first
+	}
+	first.close()
+	return second
+}
+
+// manifestAttempt asks the upstream for the manifest under form, through its
+// own token flow, and verifies a 200.
+func manifestAttempt(ctx context.Context, repo *domain.Repository, image, ref string, form upstreamImage, hdr http.Header) *manifestFetch {
+	resp, used, err := fetchUpstreamForImage(ctx, repo, form, image, "/manifests/"+ref, "", hdr)
+	used.retry = nil
+	f := &manifestFetch{err: err, reported: err, upImage: used}
+	if form.base == "" {
+		f.upPath = "/v2/" + form.primary + "/manifests/" + ref
+		f.statusPath = "/v2/" + image + "/manifests/" + ref
+	} else {
+		f.upPath = "/v2/" + used.primary + "/manifests/" + ref
+		f.statusPath = f.upPath
+		// *url.Error repeats the URL, userinfo included.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			f.reported = ue.Err
+		}
+	}
+	if err != nil {
+		return f
+	}
+	// Every answer is read here and its connection let go: a 200 into the
+	// spool, any other up to the bytes a client is ever relayed of it.
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusOK {
+		f.body, f.ct, f.spoolErr = spoolFetchedManifest(resp, ref)
+		f.resp = resp
+		return f
+	}
+	held, _ := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes))
+	f.shaped = repoproxy.RegistryShaped(resp.StatusCode, resp.Header, held)
+	kept := *resp
+	kept.Body = io.NopCloser(bytes.NewReader(held))
+	f.resp = &kept
+	return f
 }
 
 func (h *Handler) loadCachedManifestForProxy(ctx context.Context, repo *domain.Repository, image, ref string) (*domain.Asset, *manifestBody, error, error) {
@@ -122,22 +242,34 @@ func (h *Handler) withManifestLock(ctx context.Context, repo *domain.Repository,
 	return h.deps.Assets.WithBlobKeyLock(ctx, "oci:manifest:"+repo.Name+":"+manifestPath(image, ref), fn)
 }
 
-func (h *Handler) serveFetchedManifest(ctx context.Context, c *gin.Context, repo *domain.Repository, image string, upImage upstreamImage, ref string, resp *http.Response) error {
+// spoolFetchedManifest reads and verifies the manifest of a 200: whole, a
+// manifest (never a web page), and the digest asked for. A body that fails is
+// closed.
+func spoolFetchedManifest(resp *http.Response, ref string) (*manifestBody, string, error) {
 	body, err := spoolManifest(resp.Body)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	defer body.Close()
 	if resp.ContentLength >= 0 && resp.ContentLength != body.size {
-		return fmt.Errorf("truncated manifest response")
+		body.Close()
+		return nil, "", fmt.Errorf("truncated manifest response")
 	}
 	ct, err := body.contentType(resp.Header.Get("Content-Type"))
 	if err != nil {
-		return err
+		body.Close()
+		return nil, "", err
 	}
 	if strings.Contains(ref, ":") && ref != "sha256:"+body.sha256 {
-		return fmt.Errorf("upstream manifest does not match requested digest")
+		body.Close()
+		return nil, "", fmt.Errorf("upstream manifest does not match requested digest")
 	}
+	return body, ct, nil
+}
+
+// storeFetchedManifest caches a verified upstream manifest and serves it.
+func (h *Handler) storeFetchedManifest(ctx context.Context, c *gin.Context, repo *domain.Repository, image string, upImage upstreamImage,
+	ref string, body *manifestBody, ct string,
+) error {
 	if !acceptsManifest(manifestAccept(c), ct) {
 		dockerError(c, http.StatusNotAcceptable, "MANIFEST_UNKNOWN", "upstream manifest media type is not acceptable")
 		return nil
@@ -179,21 +311,27 @@ func (h *Handler) serveFetchedManifest(ctx context.Context, c *gin.Context, repo
 // these bytes for this image. The name the upstream knows the image under is
 // tried first, and the fallback name — the "library/" form of a Docker Hub
 // official image (#757) — only when the upstream does not know the first.
+// A provisional image-name layout is followed by today's request; neither
+// decides the layout.
 func (h *Handler) manifestAvailableUpstream(ctx context.Context, repo *domain.Repository, upImage upstreamImage, ct string, body *manifestBody) bool {
 	ref := "sha256:" + body.sha256
-	if h.manifestMatchesUpstream(ctx, repo, upImage.primary, ref, ct, body) {
+	if h.manifestMatchesUpstream(ctx, repo, upImage.base, upImage.primary, ref, ct, body) {
 		return true
 	}
-	if upImage.fallback == "" {
+	if upImage.fallback != "" && h.manifestMatchesUpstream(ctx, repo, upImage.base, upImage.fallback, ref, ct, body) {
+		return true
+	}
+	if upImage.retry == nil {
 		return false
 	}
-	return h.manifestMatchesUpstream(ctx, repo, upImage.fallback, ref, ct, body)
+	return h.manifestAvailableUpstream(ctx, repo, *upImage.retry, ct, body)
 }
 
 // manifestMatchesUpstream reports whether the upstream serves exactly these
-// bytes for the image under the given name.
-func (h *Handler) manifestMatchesUpstream(ctx context.Context, repo *domain.Repository, image, ref, ct string, body *manifestBody) bool {
-	resp, err := repoproxy.FetchUpstreamOnce(ctx, repo, "/v2/"+image+"/manifests/"+ref, "", http.Header{"Accept": []string{ct}})
+// bytes for the image under the given name, joined to base (empty is
+// remote_url).
+func (h *Handler) manifestMatchesUpstream(ctx context.Context, repo *domain.Repository, base, image, ref, ct string, body *manifestBody) bool {
+	resp, err := repoproxy.FetchUpstreamOnceAt(ctx, repo, base, "/v2/"+image+"/manifests/"+ref, "", http.Header{"Accept": []string{ct}})
 	if err != nil {
 		return false
 	}
@@ -251,9 +389,9 @@ func (h *Handler) respondManifest(c *gin.Context, repo *domain.Repository, image
 	_, _ = io.Copy(c.Writer, body.reader())
 }
 
-func (h *Handler) manifestUpstreamStatus(c *gin.Context, repo *domain.Repository, image, ref string, resp *http.Response, cached *domain.Asset, body *manifestBody, compatible bool) error {
+func (h *Handler) manifestUpstreamStatus(c *gin.Context, repo *domain.Repository, image, ref, upPath string, resp *http.Response, cached *domain.Asset, body *manifestBody, compatible bool) error {
 	if compatible {
-		repoproxy.DispatchProxyError(h.deps, repo.Name, manifestPath(image, ref), "/v2/"+image+"/manifests/"+ref, fmt.Errorf("manifest upstream status %d", resp.StatusCode))
+		repoproxy.DispatchProxyError(h.deps, repo.Name, manifestPath(image, ref), upPath, fmt.Errorf("manifest upstream status %d", resp.StatusCode))
 		h.respondManifest(c, repo, image, ref, cached, body)
 		return nil
 	}

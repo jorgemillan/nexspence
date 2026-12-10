@@ -7,7 +7,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/nexspence-oss/nexspence/internal/domain"
+	"github.com/nexspence-oss/nexspence/internal/formats"
 	"github.com/nexspence-oss/nexspence/internal/formats/repoproxy"
 )
 
@@ -35,6 +38,75 @@ type upstreamImage struct {
 	// fallback is the name to try when upstream does not know primary. Empty
 	// when no fallback applies.
 	fallback string
+	// base is the URL the /v2/ path is joined to. Empty is remote_url; a
+	// proxy that reads its remote_url path as the start of the image name
+	// joins to the host root (repoproxy.RootURL) instead.
+	base string
+	// mode is the layout this name was resolved for.
+	mode repoproxy.OCIPathMode
+	// retry is today's request — remote_url, the client's name and its
+	// "library/" fallback — tried once when the image-name layout is still
+	// provisional and does not serve the request.
+	retry *upstreamImage
+}
+
+// resolveUpstreamRoute reads the proxy's remote_url path the way the upstream
+// lays it out: in front of /v2/ (today, the upstreamImage resolved from the
+// name alone) or as the start of the image name, <host>/v2/<path>/<image>/...
+// It may probe the upstream once (repoproxy.ResolveOCIPathMode), so it is
+// called only right before a request goes upstream, never for a cache hit.
+//
+// The image-name layout has no "library/" fallback and learns nothing: there
+// the upstream's name is always <path>/<image>.
+func resolveUpstreamRoute(ctx context.Context, repo *domain.Repository, image string, today upstreamImage) upstreamImage {
+	prefix, ok := repoproxy.OCIPathPrefix(repo)
+	if !ok {
+		return today
+	}
+	mode := repoproxy.ResolveOCIPathMode(ctx, repo)
+	if !mode.Prefixed() {
+		return today
+	}
+	remote, err := repoproxy.RemoteURL(repo)
+	if err != nil {
+		return today
+	}
+	root, err := repoproxy.RootURL(remote)
+	if err != nil {
+		return today
+	}
+	route := upstreamImage{base: root, primary: prefix + "/" + image, mode: mode}
+	if mode == repoproxy.OCIPathPrefixProvisional {
+		route.retry = &today
+	}
+	return route
+}
+
+// upstreamNameAllowed reports whether an image name can go upstream behind a
+// remote_url path: no empty, "." or ".." segment, in any spelling. Under the
+// image-name layout such a segment would leave <path>/ for another project.
+func upstreamNameAllowed(name string) bool {
+	_, err := formats.CanonicalPath("/" + name)
+	return err == nil
+}
+
+// proxyNameAllowed applies upstreamNameAllowed to the name a client asked
+// for, when the proxy's remote_url has a path. The request path is checked as
+// it came, before the handler cleaned "a/../b" into "b". A proxy without a
+// path keeps today's handling.
+func proxyNameAllowed(c *gin.Context, repo *domain.Repository, image string) bool {
+	if _, ok := repoproxy.OCIPathPrefix(repo); !ok {
+		return true
+	}
+	if !upstreamNameAllowed(image) {
+		return false
+	}
+	for _, seg := range strings.Split(c.Param("path"), "/") {
+		if seg != "" && !upstreamNameAllowed(seg) {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveUpstreamImage resolves the image name to use upstream, and the
@@ -89,7 +161,7 @@ func (u upstreamImage) learn(image string) {
 func fetchUpstreamForImage(ctx context.Context, repo *domain.Repository, upImage upstreamImage,
 	image, suffix, rawQuery string, hdr http.Header,
 ) (*http.Response, upstreamImage, error) {
-	resp, err := repoproxy.FetchUpstreamOnce(ctx, repo, "/v2/"+upImage.primary+suffix, rawQuery, hdr)
+	resp, err := repoproxy.FetchUpstreamOnceAt(ctx, repo, upImage.base, "/v2/"+upImage.primary+suffix, rawQuery, hdr)
 	if err != nil {
 		return nil, upImage, err
 	}
@@ -117,7 +189,7 @@ func fetchUpstreamForImage(ctx context.Context, repo *domain.Repository, upImage
 func fetchFallbackForImage(ctx context.Context, repo *domain.Repository, upImage upstreamImage,
 	suffix, rawQuery string, hdr http.Header,
 ) (*http.Response, bool) {
-	altResp, err := repoproxy.FetchUpstreamOnce(ctx, repo, "/v2/"+upImage.fallback+suffix, rawQuery, hdr)
+	altResp, err := repoproxy.FetchUpstreamOnceAt(ctx, repo, upImage.base, "/v2/"+upImage.fallback+suffix, rawQuery, hdr)
 	if err != nil {
 		return nil, false
 	}
