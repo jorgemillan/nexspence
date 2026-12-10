@@ -60,6 +60,10 @@ gets its own token; nothing is shared between nodes.
 Create or edit the proxy with `remote_auth: "gcp"` and the Artifact Registry
 URL. In the UI, pick **Google Cloud (ADC)** under *Upstream authentication*.
 
+For Docker, `remote_url` is the registry host alone; the project and the
+repository are part of the image name. A path in a Docker proxy's `remote_url`
+is put in front of `/v2/`, which Artifact Registry does not serve.
+
 ```bash
 curl -u "$ADMIN_USER" -X POST \
   "https://nexspence.example.com/service/rest/v1/repositories/docker/proxy" \
@@ -68,11 +72,16 @@ curl -u "$ADMIN_USER" -X POST \
         "name": "gar-docker",
         "online": true,
         "proxyConfig": {
-          "remote_url": "https://europe-west1-docker.pkg.dev/my-project/my-docker",
+          "remote_url": "https://europe-west1-docker.pkg.dev",
           "remote_auth": "gcp"
         }
       }'
+
+docker pull nexspence.example.com/gar-docker/my-project/my-docker/my-image:1.0
 ```
+
+A Maven proxy, by contrast, points at the repository itself:
+`https://europe-west1-maven.pkg.dev/my-project/my-maven`.
 
 The request is refused with `400` when the provider is off, when the host of
 `remote_url` is not in `allowed_hosts`, when `remote_url` is not `https` on the

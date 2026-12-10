@@ -156,7 +156,7 @@ components:
             except that an omitted remote_password keeps the stored one and an empty
             string clears it; omitting remote_auth removes it.
           properties:
-            remote_url: { type: string, example: "https://europe-west1-docker.pkg.dev/my-project/my-repo" }
+            remote_url: { type: string, example: "https://europe-west1-maven.pkg.dev/my-project/my-repo" }
             remote_username: { type: string, description: "HTTP Basic user sent to the upstream." }
             remote_password:
               type: string
