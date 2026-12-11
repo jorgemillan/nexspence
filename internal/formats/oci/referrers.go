@@ -158,10 +158,12 @@ func (h *Handler) proxyReferrers(c *gin.Context, repo *domain.Repository, imageN
 	if route.retry != nil && !got.served() {
 		// The image-name layout is provisional and did not list the referrers —
 		// a 404 included, which may only mean "not under this name". Today's
-		// request is tried once, and decides no layout (R13).
+		// request is tried once, and decides no layout (R13). When it fails to
+		// look, its failure is the answer, as without the image-name layout: a
+		// registry's 404 there must not turn it into an empty index (I3).
 		repoproxy.NoteOCIPathRetry(ctx, repo)
 		today := referrersAttempt(ctx, repo, imageName, subjectDigest, query, *route.retry, judge)
-		if today.served() || !got.shaped || today.shaped {
+		if today.served() || today.failedToLook() || !got.shaped || today.shaped {
 			got = today
 		}
 	}
@@ -191,10 +193,29 @@ func (f *referrersFetch) served() bool {
 		len(f.body) <= maxReferrersBytes && looksLikeIndex(f.body)
 }
 
+// failedToLook reports an answer that says nothing about the subject: no
+// answer at all, a status that is not 200 nor one of an upstream without a
+// referrers API (404, 405, 501), or a 200 that could not be read whole. A 200
+// that is no image index is not one of them: no registry gave it.
+func (f *referrersFetch) failedToLook() bool {
+	if f.err != nil {
+		return true
+	}
+	switch f.resp.StatusCode {
+	case http.StatusOK:
+		return f.readErr != nil || len(f.body) > maxReferrersBytes
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return false
+	default:
+		return true
+	}
+}
+
 // referrersAttempt asks the upstream for the referrers under form, and reads
 // the answer: a 200 whole (up to the limit), any other only when judge asks
 // whether it comes from a registry. An attempt in the image-name layout
-// reports its failures without remote_url's userinfo or the raw *url.Error.
+// reports its failures without remote_url's userinfo or the raw *url.Error,
+// and names the URL it ended at without its query or fragment.
 func referrersAttempt(ctx context.Context, repo *domain.Repository, imageName, subjectDigest, query string,
 	form upstreamImage, judge bool,
 ) *referrersFetch {
@@ -212,8 +233,10 @@ func referrersAttempt(ctx context.Context, repo *domain.Repository, imageName, s
 	f.resp = resp
 	f.upstream = upstreamURLOf(resp)
 	if form.base != "" {
+		// The URL the request ended at, after any redirect: a signed storage
+		// URL carries its signature in the query.
 		if u, perr := url.Parse(f.upstream); perr == nil {
-			u.User = nil
+			u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
 			f.upstream = u.String()
 		}
 	}

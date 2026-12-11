@@ -641,6 +641,14 @@ func ServeGETWithOptions(c *gin.Context, d formats.Deps, repo *domain.Repository
 				c.Writer.WriteHeaderNow()
 				return nil
 			}
+			if joined != nil && errors.Is(joined.outcome.err, errUpstreamHTML) {
+				// The upstream only had a web page for this request, however
+				// it was asked. It is shared like a 404, since asking again
+				// would only get the page again, once per waiter and per
+				// attempt. The owner already recorded the failure.
+				answerUpstreamFailure(c, joined.outcome.err)
+				return nil
+			}
 			// 304, transport errors and quota skips have no registered body.
 			// Only these outcomes permit a remaining wave of independent fetches.
 			break
@@ -781,12 +789,18 @@ func upstreamFetchFailed(c *gin.Context, d formats.Deps, repo *domain.Repository
 ) error {
 	release(outcome{err: fetched.err})
 	DispatchProxyError(d, repo.Name, repoRelativePath, fetched.url, fetched.reported)
+	answerUpstreamFailure(c, fetched.reported)
+	return nil
+}
+
+// answerUpstreamFailure tells the client that the upstream gave nothing to
+// serve: 502, or a miss inside a group.
+func answerUpstreamFailure(c *gin.Context, reported error) {
 	if upstreamMiss(c, http.StatusBadGateway) {
 		c.Status(http.StatusNotFound)
-		return nil
+		return
 	}
-	c.JSON(http.StatusBadGateway, gin.H{"error": "upstream fetch failed: " + fetched.reported.Error()})
-	return nil
+	c.JSON(http.StatusBadGateway, gin.H{"error": "upstream fetch failed: " + reported.Error()})
 }
 
 // builtAttempt is an UpstreamAttempt with its URL joined.
