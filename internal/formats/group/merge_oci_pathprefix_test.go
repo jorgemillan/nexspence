@@ -131,6 +131,16 @@ func groupPull(r *gin.Engine, repoName, path string) *httptest.ResponseRecorder 
 	return w
 }
 
+func filterWith(seen []string, part string) []string {
+	var out []string
+	for _, s := range seen {
+		if strings.Contains(s, part) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func countWith(seen []string, part string) int {
 	n := 0
 	for _, s := range seen {
@@ -169,7 +179,8 @@ func TestGroup_OCIPathPrefixMemberServesShortName(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, "host", w.Header().Get("X-Nexspence-Source"), "the long name is the host-only proxy's")
 
-	assert.Zero(t, countWith(reg.requests(), "GET "+prefix+"/v2/img/"), "the prefixed proxy never asks <path>/v2/<name>/ once the layout is known")
+	assert.Equal(t, []string{"GET " + prefix + "/v2/img/manifests/1"}, filterWith(reg.requests(), "GET "+prefix+"/v2/img/"),
+		"the prefixed proxy asks <path>/v2/<name>/ only for the first manifest, before it confirms the layout")
 }
 
 // An unconfirmed prefixed member costs at most two manifest requests for an
@@ -193,13 +204,14 @@ func TestGroup_OCIPathPrefixUnconfirmedMissContinues(t *testing.T) {
 		countWith(seen, prefix+"/v2/other/manifests/")
 	assert.LessOrEqual(t, pfxManifests, 2, "at most two manifest requests from the prefixed member: %v", seen)
 
-	// Still unconfirmed: a miss straight at the member tries both layouts.
+	// Still unconfirmed: a miss straight at the member tries both layouts,
+	// today's first.
 	reg.reset()
 	w = groupPull(r, "pfx", "/v2/missing/manifests/1")
 	require.Equal(t, http.StatusNotFound, w.Code)
 	assert.Equal(t, []string{
-		"GET /v2/" + strings.TrimPrefix(prefix, "/") + "/missing/manifests/1",
 		"GET " + prefix + "/v2/missing/manifests/1",
+		"GET /v2/" + strings.TrimPrefix(prefix, "/") + "/missing/manifests/1",
 	}, reg.requests())
 }
 
@@ -237,9 +249,9 @@ func TestGroup_OCIGARMemberMissFallsToOtherProxy(t *testing.T) {
 	gar.reset()
 	groupPull(r, "gar", "/v2/missing/manifests/1")
 	assert.Equal(t, []string{
-		"GET /v2/" + strings.TrimPrefix(prefix, "/") + "/missing/manifests/1",
 		"GET " + prefix + "/v2/missing/manifests/1",
-	}, gar.requests(), "still provisional")
+		"GET /v2/" + strings.TrimPrefix(prefix, "/") + "/missing/manifests/1",
+	}, gar.requests(), "still provisional: today's request first")
 }
 
 // A reverse proxy that only forwards image routes under its path is pulled

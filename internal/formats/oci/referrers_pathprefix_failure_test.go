@@ -6,17 +6,20 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// While the image-name layout is provisional, a registry's 404 there may only
-// mean "not under this name". If today's request then fails to look — a
-// refusal, a server error, no answer — nothing is known about the subject's
-// referrers, and the client gets what the proxy without the path layout gives
-// it: a 502, never an empty index a policy gate would read as "unsigned" (I3).
+// While the image-name layout is provisional, today's request goes first and
+// a registry's 404 in the image-name layout may only mean "not under this
+// name". If today's request fails to look — a refusal, a server error, no
+// answer — nothing is known about the subject's referrers, and unless the
+// image-name layout lists them the client gets what the proxy without the
+// path layout gives it: a 502, never an empty index a policy gate would read
+// as "unsigned" (I3).
 
 // referrersFailure is how today's referrers request fails.
 type referrersFailure struct {
@@ -136,9 +139,9 @@ func TestReferrers_PathPrefix_TodayFailureIsNotEmpty(t *testing.T) {
 			got := referrersAnswerOf(setupWithWebhooks(pathProxyRepo(reg.remote()), disp), disp, reg.URL)
 			require.Equal(t, []string{
 				"GET " + prefix + "/v2/",
-				"GET /v2/" + reg.named("other") + "/referrers/" + digest(pathPrefixManifest),
 				"GET " + prefix + "/v2/other/referrers/" + digest(pathPrefixManifest),
-			}, withoutRepeats(reg.requests()), "the image-name layout, then today's request")
+				"GET /v2/" + reg.named("other") + "/referrers/" + digest(pathPrefixManifest),
+			}, withoutRepeats(reg.requests()), "today's request, then the image-name layout")
 
 			if failure.empty {
 				assert.Equal(t, http.StatusOK, got.status, got.body)
@@ -150,6 +153,62 @@ func TestReferrers_PathPrefix_TodayFailureIsNotEmpty(t *testing.T) {
 			assert.Equal(t, want, got, "what the proxy without the path layout answers")
 		})
 	}
+}
+
+// Today's request fails to look, in every way, and the image-name layout lists
+// the referrers: its index is the answer.
+func TestReferrers_PathPrefix_TodayFailurePrefixServes(t *testing.T) {
+	for _, failure := range referrersFailures() {
+		t.Run(failure.name, func(t *testing.T) {
+			prefix := freshPath("/proj") + "/repo"
+			reg := referrersFailingToday(t, prefix, false, failure.answer)
+			r, _ := setupWithDeps(pathProxyRepo(reg.remote()))
+
+			w := registryRequest(r, http.MethodGet, referrersTarget("img"))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, pathPrefixIndex, w.Body.String())
+			assert.Equal(t, []string{
+				"GET " + prefix + "/v2/",
+				"GET " + prefix + "/v2/img/referrers/" + digest(pathPrefixManifest),
+				"GET /v2/" + reg.named("img") + "/referrers/" + digest(pathPrefixManifest),
+			}, withoutRepeats(reg.requests()), "today's request, then the image-name layout")
+		})
+	}
+}
+
+// A provisional layout on a host whose root does not answer (CR22): today's
+// request lists the referrers at once; when it has none, its answer stands
+// once the image-name layout's bound runs out, which is logged once.
+func TestReferrers_PathPrefix_PrefixTimeout(t *testing.T) {
+	logs := observeProxyInfo(t)
+	limit := lowerPrefixBound(t)
+	reg := newSlowPrefixRegistry(t)
+	r, _ := setupWithDeps(pathProxyRepo(reg.remote()))
+
+	start := time.Now()
+	w := registryRequest(r, http.MethodGet, referrersTarget("img"))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, pathPrefixIndex, w.Body.String())
+	assert.Less(t, time.Since(start), limit, "served without waiting for the hung root")
+	assert.Equal(t, []string{
+		"GET " + reg.prefix + "/v2/",
+		"GET " + reg.prefix + "/v2/img/referrers/" + digest(pathPrefixManifest),
+	}, reg.requests())
+
+	for i := range 2 {
+		reg.reset()
+		start = time.Now()
+		w = registryRequest(r, http.MethodGet, referrersTarget("other"))
+		elapsed := time.Since(start)
+		requireEmptyIndex(t, w)
+		assert.GreaterOrEqual(t, elapsed, limit)
+		assert.Less(t, elapsed, limit+2*time.Second, "lookup %d: no longer than the bound, give or take", i)
+		assert.Equal(t, []string{
+			"GET " + reg.prefix + "/v2/other/referrers/" + digest(pathPrefixManifest),
+			"GET /v2/" + strings.TrimPrefix(reg.prefix, "/") + "/other/referrers/" + digest(pathPrefixManifest),
+		}, reg.requests(), "lookup %d: still provisional, both layouts", i)
+	}
+	assert.Equal(t, 1, logs.FilterMessageSnippet("no answer in time").Len(), "logged once per remote_url")
 }
 
 // withoutRepeats drops a request repeated right after itself: the HTTP client

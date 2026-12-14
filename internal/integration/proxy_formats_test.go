@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -675,11 +676,23 @@ func TestProxyOCI_PathPrefix_RealShape(t *testing.T) {
 	pull("/v2/oci-prefix-group/app/manifests/2.0", manifest)
 	pull("/v2/oci-prefix-group/app/blobs/"+sha256Digest(blob), blob)
 
-	for _, p := range requests() {
-		assert.False(t, strings.HasPrefix(p, "/t54-proj/t54-repo/v2/app/"), "asked the repository path for an image: %s", p)
+	// While the layout is provisional, the first manifest goes out as today's
+	// request first (GAR's web page), then in the image-name layout, which
+	// confirms it; from then on, nothing goes out as today's request. A
+	// layout already confirmed (the same remote_url in an earlier run of this
+	// process) skips today's request altogether.
+	seen := requests()
+	first := "/v2/t54-proj/t54-repo/app/manifests/1.0"
+	confirmedAt := slices.Index(seen, first)
+	require.GreaterOrEqual(t, confirmedAt, 0, "the image-name layout served the first manifest: %v", seen)
+	for i, p := range seen {
+		if !strings.HasPrefix(p, "/t54-proj/t54-repo/v2/app/") {
+			continue
+		}
+		assert.Equal(t, "/t54-proj/t54-repo/v2/app/manifests/1.0", p, "only the first manifest goes out as today's request: %v", seen)
+		assert.Less(t, i, confirmedAt, "before the layout was confirmed: %v", seen)
 	}
-	assert.Contains(t, requests(), "/v2/t54-proj/t54-repo/app/manifests/1.0")
-	assert.Contains(t, requests(), "/v2/t54-proj/t54-repo/app/manifests/2.0")
+	assert.Contains(t, seen, "/v2/t54-proj/t54-repo/app/manifests/2.0")
 }
 
 // Who may pull, and what may never leave, is decided before the proxy works

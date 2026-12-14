@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -153,18 +154,28 @@ func (h *Handler) proxyReferrers(c *gin.Context, repo *domain.Repository, imageN
 	// Only artifactType is forwarded; the client's pagination is dropped. See
 	// upstreamQuery.
 	query := upstreamQuery(c)
-	judge := route.retry != nil
-	got := referrersAttempt(ctx, repo, imageName, subjectDigest, query, route, judge)
-	if route.retry != nil && !got.served() {
-		// The image-name layout is provisional and did not list the referrers —
-		// a 404 included, which may only mean "not under this name". Today's
-		// request is tried once, and decides no layout (R13). When it fails to
-		// look, its failure is the answer, as without the image-name layout: a
-		// registry's 404 there must not turn it into an empty index (I3).
+	if route.today == nil {
+		h.relayReferrers(c, repo, repoPath, referrersAttempt(ctx, repo, imageName, subjectDigest, query, route, false, 0))
+		return
+	}
+	// The image-name layout is provisional: today's request goes first, and
+	// what it lists is the answer. Otherwise the image-name layout is asked
+	// once, within its bound, and decides no layout (R13). Its index is the
+	// answer; its registry answer (a 404 that may only mean "not under this
+	// name") wins only over today's answer that is no registry's and no
+	// failure to look — GAR's web page. When today's request fails to look,
+	// its failure is the answer, as without the image-name layout: a
+	// registry's 404 there must not turn it into an empty index (I3).
+	today := referrersAttempt(ctx, repo, imageName, subjectDigest, query, *route.today, true, 0)
+	got := today
+	if !today.served() {
 		repoproxy.NoteOCIPathRetry(ctx, repo)
-		today := referrersAttempt(ctx, repo, imageName, subjectDigest, query, *route.retry, judge)
-		if today.served() || today.failedToLook() || !got.shaped || today.shaped {
-			got = today
+		prefixed := referrersAttempt(ctx, repo, imageName, subjectDigest, query, route, true, repoproxy.OCIPathPrefixAttemptTimeout())
+		if prefixed.expired {
+			repoproxy.NoteOCIPathPrefixTimeout(ctx, repo)
+		}
+		if prefixed.served() || (prefixed.shaped && !today.shaped && !today.failedToLook()) {
+			got = prefixed
 		}
 	}
 	h.relayReferrers(c, repo, repoPath, got)
@@ -185,6 +196,9 @@ type referrersFetch struct {
 	upstream string
 	// shaped reports a registry's answer (repoproxy.RegistryShaped).
 	shaped bool
+	// expired reports an attempt whose bound ran out before its answer: no
+	// answer, and no registry's.
+	expired bool
 }
 
 // served reports whether the answer lists the referrers.
@@ -212,16 +226,26 @@ func (f *referrersFetch) failedToLook() bool {
 }
 
 // referrersAttempt asks the upstream for the referrers under form, and reads
-// the answer: a 200 whole (up to the limit), any other only when judge asks
-// whether it comes from a registry. An attempt in the image-name layout
-// reports its failures without remote_url's userinfo or the raw *url.Error,
-// and names the URL it ended at without its query or fragment.
+// the answer: a 200 whole (up to the size limit), any other only when judge
+// asks whether it comes from a registry. A positive limit bounds the wait for
+// the answer, token flow included, but not the read of its body. An attempt
+// in the image-name layout reports its failures without remote_url's userinfo
+// or the raw *url.Error, and names the URL it ended at without its query or
+// fragment.
 func referrersAttempt(ctx context.Context, repo *domain.Repository, imageName, subjectDigest, query string,
-	form upstreamImage, judge bool,
+	form upstreamImage, judge bool, limit time.Duration,
 ) *referrersFetch {
 	hdr := http.Header{"Accept": []string{mediaTypeImageIndex}}
-	resp, _, err := fetchUpstreamForImage(ctx, repo, form, imageName, "/referrers/"+subjectDigest, query, hdr)
-	f := &referrersFetch{err: err, reported: err}
+	actx, answered, release := repoproxy.BoundAnswer(ctx, limit)
+	defer release()
+	resp, _, err := fetchUpstreamForImage(actx, repo, form, imageName, "/referrers/"+subjectDigest, query, hdr)
+	if answered() {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		resp, err = nil, errNoUpstreamAnswerInTime
+	}
+	f := &referrersFetch{err: err, reported: err, expired: errors.Is(err, errNoUpstreamAnswerInTime)}
 	if err != nil {
 		var ue *url.Error
 		if form.base != "" && errors.As(err, &ue) {

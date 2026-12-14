@@ -169,24 +169,40 @@ func (page *webPage) authorizations() []string {
 }
 
 // newGAR is a registry with GAR's shape: <prefix>/v2/... redirects to page.
+// GAR sends its web page from another host; net/http keeps an Authorization
+// header on a redirect to the same host name on another port, so the page is
+// named by another host name.
 func newGAR(t *testing.T, page *webPage, bearer bool) *rootRegistry {
 	t.Helper()
+	landing := strings.Replace(page.URL, "127.0.0.1", "localhost", 1) + "/landing"
 	return newRootRegistry(t, &rootRegistry{
 		prefix: freshPath("/proj") + "/repo",
 		image:  "img",
 		bearer: bearer,
 		underPath: func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, page.URL+"/landing", http.StatusFound)
+			http.Redirect(w, r, landing, http.StatusFound)
 		},
 	})
 }
 
 // requireImageNameLayout checks that every request but the layout probe and
-// the token requests asked for /v2/<prefix>/<image>/...
+// the token requests asked for /v2/<prefix>/<image>/..., but for today's
+// request that goes first while the layout is provisional: each one of those
+// is followed by the same request in the image-name layout, since GAR's web
+// page never serves.
 func requireImageNameLayout(t *testing.T, reg *rootRegistry, seen []string, image string) {
 	t.Helper()
+	var asked []string
 	for _, s := range seen {
 		if s == "GET "+reg.prefix+"/v2/" || strings.HasPrefix(s, "token ") {
+			continue
+		}
+		asked = append(asked, s)
+	}
+	for i, s := range asked {
+		if rest, ok := strings.CutPrefix(s, "GET "+reg.prefix+"/v2/"+image+"/"); ok {
+			require.Less(t, i+1, len(asked), "today's request %q not followed by the image-name layout: %v", s, seen)
+			require.Equal(t, "GET /v2/"+reg.named(image)+"/"+rest, asked[i+1], "today's request, then the same in the image-name layout: %v", seen)
 			continue
 		}
 		require.True(t, strings.HasPrefix(s, "GET /v2/"+reg.named(image)+"/"), "request %q outside /v2/%s/: %v", s, reg.named(image), seen)
@@ -228,7 +244,8 @@ func TestProxyManifest_PathPrefix_Shapes(t *testing.T) {
 	require.NotNil(t, asset, "cached under the client's name")
 }
 
-// The whole flow, from the probe: one probe, then only the image-name layout.
+// The whole flow, from the probe: one probe, today's request and the
+// image-name layout, which confirms; from then on only the image-name layout.
 func TestProxyManifest_PathPrefix_OneProbeThenImageNameLayout(t *testing.T) {
 	page := newWebPage(t)
 	gar := newGAR(t, page, false)
@@ -241,6 +258,7 @@ func TestProxyManifest_PathPrefix_OneProbeThenImageNameLayout(t *testing.T) {
 	seen := gar.requests()
 	assert.Equal(t, []string{
 		"GET " + gar.prefix + "/v2/",
+		"GET " + gar.prefix + "/v2/img/manifests/1",
 		"GET /v2/" + gar.named("img") + "/manifests/1",
 		"GET /v2/" + gar.named("img") + "/manifests/2",
 	}, seen, "the digest was already cached by the tags")
@@ -286,7 +304,8 @@ func TestProxyManifest_PathPrefix_RepairBranch(t *testing.T) {
 }
 
 // GAR's shape with the proxy's Basic credential: the web page's host sees the
-// probe alone, without the credential, and the pull works (CA5).
+// probe and today's request, without the credential, and the pull works
+// (CA5).
 func TestProxyManifest_PathPrefix_GARShape(t *testing.T) {
 	page := newWebPage(t)
 	gar := newGAR(t, page, false)
@@ -295,7 +314,7 @@ func TestProxyManifest_PathPrefix_GARShape(t *testing.T) {
 	w := registryRequest(r, http.MethodGet, "/v2/img/manifests/1")
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.Equal(t, pathPrefixManifest, w.Body.String())
-	require.Equal(t, []string{""}, page.authorizations(), "one request, the probe, without the credential")
+	require.Equal(t, []string{"", ""}, page.authorizations(), "the probe and today's request, without the credential")
 	for i, auth := range gar.authorizations() {
 		assert.True(t, strings.HasPrefix(auth, "Basic "), "request %d to remote_url's host carries the credential", i)
 	}
@@ -316,12 +335,18 @@ func TestProxyManifest_PathPrefix_BearerScope(t *testing.T) {
 	require.GreaterOrEqual(t, i, 0, "token asked for the image-name scope: %v", seen)
 	assert.True(t, strings.HasPrefix(auth[i], "Basic "), "with the proxy's credential")
 	assert.Equal(t, "Bearer "+rootToken, auth[len(auth)-1], "the retry carries the token")
-	assert.Equal(t, []string{""}, page.authorizations(), "no credential to another host")
+	require.Greater(t, len(page.authorizations()), 1, "the probe and today's request reach the page")
+	for _, a := range page.authorizations() {
+		assert.Empty(t, a, "no credential to another host")
+	}
 }
 
-// A Docker Hub proxy with the path /library: the image-name layout asks for
-// library/nginx once, with no "library/" fallback on top, and learns nothing
-// (CA11).
+// A Docker Hub proxy with the path /library: while provisional, today's
+// request goes first with its "library/" fallback, as the base asks; then the
+// image-name layout asks for library/nginx once, with no "library/" fallback
+// on top, and learns nothing (CA11). The path is the literal /library, so a
+// repeated run finds the layout already confirmed and asks the image-name
+// layout alone.
 func TestProxyManifest_PathPrefix_DockerHubLibrary(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
@@ -363,7 +388,16 @@ func TestProxyManifest_PathPrefix_DockerHubLibrary(t *testing.T) {
 			manifests = append(manifests, p)
 		}
 	}
-	assert.Equal(t, []string{"/v2/library/nginx/manifests/latest"}, manifests)
+	prefixed := "/v2/library/nginx/manifests/latest"
+	if len(manifests) > 1 {
+		assert.Equal(t, []string{
+			"/library/v2/nginx/manifests/latest",
+			"/library/v2/library/nginx/manifests/latest",
+			prefixed,
+		}, manifests, "provisional: today's request and its fallback, as the base, then the image-name layout")
+	} else {
+		assert.Equal(t, []string{prefixed}, manifests, "confirmed")
+	}
 
 	// A Hub proxy without a path still goes through the fallback for a short
 	// name nobody has asked for before.
@@ -376,9 +410,10 @@ func TestProxyManifest_PathPrefix_DockerHubLibrary(t *testing.T) {
 	assert.Contains(t, got, "/v2/library/"+short+"/manifests/latest")
 }
 
-// Before anything is served, a missing image costs two requests (the
-// image-name layout, then today's); a served manifest confirms the layout,
-// and from then on one request each (CA17).
+// Before anything is served, a missing image costs two requests (today's,
+// then the image-name layout), and the client gets the registry's answer; a
+// manifest served in the image-name layout confirms it, and from then on one
+// request each (CA17).
 func TestProxyManifest_PathPrefix_ConfirmationSequence(t *testing.T) {
 	core, logs := observer.New(zapcore.InfoLevel)
 	repoproxy.SetLogger(zap.New(core).Sugar())
@@ -392,15 +427,18 @@ func TestProxyManifest_PathPrefix_ConfirmationSequence(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, w.Code)
 	assert.Equal(t, []string{
 		"GET " + reg.prefix + "/v2/",
-		"GET /v2/" + reg.named("no") + "/manifests/1",
 		"GET " + reg.prefix + "/v2/no/manifests/1",
-	}, reg.requests(), "probe, image-name layout, then today's request")
+		"GET /v2/" + reg.named("no") + "/manifests/1",
+	}, reg.requests(), "probe, today's request, then the image-name layout")
 	assert.Equal(t, manifestUnknown, w.Body.String(), "the registry's answer, not the web server's 404")
 
 	reg.reset()
 	w = registryRequest(r, http.MethodGet, "/v2/img/manifests/1")
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	assert.Equal(t, []string{"GET /v2/" + reg.named("img") + "/manifests/1"}, reg.requests())
+	assert.Equal(t, []string{
+		"GET " + reg.prefix + "/v2/img/manifests/1",
+		"GET /v2/" + reg.named("img") + "/manifests/1",
+	}, reg.requests(), "still provisional: today's request first")
 	assert.Equal(t, 1, logs.FilterMessageSnippet("confirmed").Len(), "the confirmation is logged")
 
 	reg.reset()
@@ -425,9 +463,9 @@ func TestProxyManifest_PathPrefix_GARMissIsRegistryAnswer(t *testing.T) {
 	w = registryRequest(r, http.MethodGet, "/v2/missing/manifests/2")
 	require.Equal(t, http.StatusNotFound, w.Code)
 	assert.Equal(t, []string{
-		"GET /v2/" + gar.named("missing") + "/manifests/2",
 		"GET " + gar.prefix + "/v2/missing/manifests/2",
-	}, gar.requests(), "still provisional: today's request is tried again")
+		"GET /v2/" + gar.named("missing") + "/manifests/2",
+	}, gar.requests(), "still provisional: today's request goes first again")
 }
 
 // What is cached is served without a request, the probe included, even with
@@ -461,11 +499,12 @@ func TestProxyManifest_PathPrefix_CacheHitsNeverProbe(t *testing.T) {
 }
 
 // Each attempt runs its own token flow: nothing of one reaches the other.
+// Today's request goes first and does not serve; the image-name layout does.
 func TestProxyManifest_PathPrefix_TokenPerAttempt(t *testing.T) {
 	var reg *rootRegistry
 	reg = newRootRegistry(t, &rootRegistry{
 		prefix: freshPath("/proj") + "/repo",
-		image:  "nothing-here",
+		image:  "img",
 		bearer: true,
 		underPath: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == reg.prefix+"/v2/" {
@@ -477,8 +516,9 @@ func TestProxyManifest_PathPrefix_TokenPerAttempt(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
-			_, _ = w.Write([]byte(pathPrefixManifest))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(manifestUnknown))
 		},
 	})
 	r, _ := setupWithDeps(withRemoteCredentials(pathProxyRepo(reg.remote())))
@@ -492,13 +532,13 @@ func TestProxyManifest_PathPrefix_TokenPerAttempt(t *testing.T) {
 	todayRoute := "GET " + reg.prefix + "/v2/img/manifests/1"
 	assert.Equal(t, []string{
 		"GET " + reg.prefix + "/v2/",
-		prefixRoute, "token repository:" + reg.named("img") + ":pull", prefixRoute,
 		todayRoute, "token repository:today:pull", todayRoute,
+		prefixRoute, "token repository:" + reg.named("img") + ":pull", prefixRoute,
 	}, seen)
 	if len(auth) == 7 {
 		assert.True(t, strings.HasPrefix(auth[1], "Basic "))
 		assert.Equal(t, "Bearer "+rootToken, auth[3])
-		assert.True(t, strings.HasPrefix(auth[4], "Basic "), "today's request starts from the proxy's credential")
+		assert.True(t, strings.HasPrefix(auth[4], "Basic "), "the image-name layout starts from the proxy's credential")
 		assert.Equal(t, "Bearer "+rootToken, auth[6])
 	}
 }

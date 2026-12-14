@@ -522,6 +522,52 @@ func TestOCIPathMode_SlowProbeIsCut(t *testing.T) {
 	}
 }
 
+// The image-name layout's own bound while it is provisional: 5 s, which a
+// test lowers and restores.
+func TestOCIPathPrefixAttemptTimeout_Default(t *testing.T) {
+	assert.Equal(t, 5*time.Second, OCIPathPrefixAttemptTimeout())
+	restore := SetOCIPathPrefixAttemptTimeoutForTest(200 * time.Millisecond)
+	assert.Equal(t, 200*time.Millisecond, OCIPathPrefixAttemptTimeout())
+	restore()
+	assert.Equal(t, 5*time.Second, OCIPathPrefixAttemptTimeout())
+}
+
+// BoundAnswer cancels the attempt's context when no answer came in time, and
+// only then: once answered, the context lives until it is released, however
+// long the body takes.
+func TestBoundAnswer(t *testing.T) {
+	t.Run("no answer in time", func(t *testing.T) {
+		actx, answered, release := BoundAnswer(t.Context(), 20*time.Millisecond)
+		defer release()
+		select {
+		case <-actx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the bound did not cancel the attempt")
+		}
+		assert.True(t, answered(), "it ran out")
+		assert.NoError(t, t.Context().Err(), "the request's own context is untouched")
+	})
+	t.Run("answered in time", func(t *testing.T) {
+		actx, answered, release := BoundAnswer(t.Context(), 50*time.Millisecond)
+		assert.False(t, answered())
+		time.Sleep(150 * time.Millisecond)
+		assert.NoError(t, actx.Err(), "the body is not cut by the bound")
+		release()
+		assert.Error(t, actx.Err(), "released once the body is done with")
+	})
+	t.Run("no bound", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		actx, answered, release := BoundAnswer(ctx, 0)
+		time.Sleep(20 * time.Millisecond)
+		assert.False(t, answered())
+		release()
+		assert.NoError(t, actx.Err(), "release leaves the caller's context alone")
+		cancel()
+		assert.Error(t, actx.Err(), "and it is the caller's context")
+	})
+}
+
 func TestOCIPathMode_Limits(t *testing.T) {
 	assert.Equal(t, 10*time.Second, ociPathProbeTimeout)
 	assert.Equal(t, 30*time.Second, ociPathRetryAfter)
@@ -741,6 +787,8 @@ func TestOCIPathLog_NoSecrets(t *testing.T) {
 	require.Equal(t, OCIPathPrefixProvisional, ResolveOCIPathMode(t.Context(), repo))
 	NoteOCIPathRetry(t.Context(), repo)
 	NoteOCIPathRetry(t.Context(), repo)
+	NoteOCIPathPrefixTimeout(t.Context(), repo)
+	NoteOCIPathPrefixTimeout(t.Context(), repo)
 	ConfirmOCIPathPrefix(t.Context(), repo)
 	ConfirmOCIPathPrefix(t.Context(), repo)
 
@@ -783,9 +831,16 @@ func TestOCIPathLog_NoSecrets(t *testing.T) {
 		levels[e.Level]++
 	}
 	assert.Equal(t, 1, levels[zapcore.WarnLevel], "the undecided probe warns")
-	// Result, retry and confirmation for the first remote; result and settle
-	// for the second.
-	assert.Equal(t, 5, levels[zapcore.InfoLevel])
+	// Result, retry, timeout and confirmation for the first remote; result
+	// and settle for the second.
+	assert.Equal(t, 6, levels[zapcore.InfoLevel])
+
+	// The retry is the image-name layout's, after today's request.
+	assert.Equal(t, 1, logs.FilterMessage("oci remote_url path: today's request did not serve, trying the path as the start of the image name").Len())
+	assert.Zero(t, logs.FilterMessageSnippet("with the path in front").Len(), "today's request goes first now")
+	timeouts := logs.FilterMessageSnippet("no answer in time")
+	require.Equal(t, 1, timeouts.Len(), "the bound running out is logged once per remote_url")
+	assert.Equal(t, OCIPathPrefixProvisional.String(), timeouts.All()[0].ContextMap()["mode"], "and changes no layout")
 }
 
 func TestOCIPathResponse_Shapes(t *testing.T) {

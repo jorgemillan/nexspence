@@ -530,16 +530,19 @@ type ServeOptions struct {
 	// same artifact. It is called on a cache miss only, right before the
 	// upstream is asked: a cache hit never works it out.
 	//
-	// The first attempt that serves the request — a 2xx (not HTML when the
-	// attempt rejects it) or a 304 — is used, and the rest are not tried. When
-	// none serves it, the client gets the last attempt's answer, unless that
-	// one is no registry answer (see RegistryShaped) and an earlier one is.
-	// An attempt that is not served is read (up to 1 MiB) and closed before
-	// the next one goes out, so it holds no connection meanwhile.
+	// The attempts go out in the order given, and the first that serves the
+	// request — a 2xx (not HTML when the attempt rejects it) or a 304 — is
+	// used: the rest are not tried. When none serves it, the client gets the
+	// first answer that comes from a registry (see RegistryShaped) and, when
+	// none does, the first attempt's: a served answer beats a registry's,
+	// which beats the rest, and a tie goes to the earlier attempt. An attempt
+	// that is not served is read (up to 1 MiB) and closed before the next one
+	// goes out, so it holds no connection meanwhile.
 	//
-	// An OCI proxy whose remote_url path may be the start of the image name
-	// asks <host>/v2/<path>/<name>/... first and, while that layout is not
-	// confirmed, today's <remote_url>/v2/<name>/... after it.
+	// An OCI proxy whose remote_url path may be the start of the image name,
+	// while that layout is not confirmed, asks today's
+	// <remote_url>/v2/<name>/... first and <host>/v2/<path>/<name>/... only
+	// when today's is not served, within that attempt's AnswerTimeout.
 	Attempts func(ctx context.Context) []UpstreamAttempt
 }
 
@@ -558,6 +561,11 @@ type UpstreamAttempt struct {
 	// RejectHTML refuses an HTML page as the artifact: a 2xx text/html answer
 	// does not serve the request, and is never cached.
 	RejectHTML bool
+	// AnswerTimeout, when positive, bounds how long the attempt waits for
+	// its answer's headers, its token flow included. An attempt that runs out
+	// is not served and is no registry answer. The bound never cuts a body
+	// that is already coming.
+	AnswerTimeout time.Duration
 }
 
 // heldAttemptLimit bounds what is kept of an attempt that did not serve the
@@ -876,6 +884,9 @@ type heldAttempt struct {
 	shaped bool
 }
 
+// errNoAnswerInTime is the failure of an attempt whose AnswerTimeout ran out.
+var errNoAnswerInTime = errors.New("no answer from the upstream in time")
+
 // fetchAttempts asks the upstream each way in turn; see ServeOptions.Attempts.
 func fetchAttempts(ctx context.Context, repo *domain.Repository, method, baseRemote string, hdr http.Header,
 	attempts []builtAttempt,
@@ -885,8 +896,7 @@ func fetchAttempts(ctx context.Context, repo *domain.Repository, method, baseRem
 		if i > 0 {
 			NoteOCIPathRetry(ctx, repo)
 		}
-		resp, err := fetchWithFallback(ctx, repo, method, a.url, baseRemote, hdr,
-			ServeOptions{FallbackUpstreamPath: a.FallbackPath, OnFallbackUsed: a.OnFallbackUsed})
+		resp, err := fetchAttempt(ctx, repo, method, baseRemote, hdr, a)
 		if err == nil && attemptServes(resp, a.RejectHTML) {
 			return resp, a.report(nil)
 		}
@@ -902,20 +912,58 @@ func fetchAttempts(ctx context.Context, repo *domain.Repository, method, baseRem
 		}
 		held = append(held, h)
 	}
-	last := held[len(held)-1]
-	chosen := last
-	if !last.shaped {
-		for _, h := range held[:len(held)-1] {
-			if h.shaped {
-				chosen = h
-				break
-			}
+	// None served: the first registry answer, else the first attempt.
+	chosen := 0
+	for i, h := range held {
+		if h.shaped {
+			chosen = i
+			break
 		}
 	}
-	if chosen.resp != last.resp && last.resp != nil {
-		_ = last.resp.Body.Close()
+	for i, h := range held {
+		if i != chosen && h.resp != nil {
+			_ = h.resp.Body.Close()
+		}
 	}
-	return chosen.resp, chosen.report(chosen.err)
+	return held[chosen].resp, held[chosen].report(held[chosen].err)
+}
+
+// fetchAttempt asks the upstream one way, within the attempt's AnswerTimeout
+// when it has one. An attempt that runs out logs it once per remote_url and
+// fails without an answer; one answered in time keeps its body until that is
+// closed.
+func fetchAttempt(ctx context.Context, repo *domain.Repository, method, baseRemote string, hdr http.Header,
+	a builtAttempt,
+) (*http.Response, error) {
+	actx, answered, release := BoundAnswer(ctx, a.AnswerTimeout)
+	resp, err := fetchWithFallback(actx, repo, method, a.url, baseRemote, hdr,
+		ServeOptions{FallbackUpstreamPath: a.FallbackPath, OnFallbackUsed: a.OnFallbackUsed})
+	if answered() {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		release()
+		NoteOCIPathPrefixTimeout(ctx, repo)
+		return nil, errNoAnswerInTime
+	}
+	if err != nil || a.AnswerTimeout <= 0 {
+		release()
+		return resp, err
+	}
+	resp.Body = releasingBody{ReadCloser: resp.Body, release: release}
+	return resp, nil
+}
+
+// releasingBody releases an attempt's bound once its body is closed.
+type releasingBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b releasingBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.release()
+	return err
 }
 
 // peekUpstreamBody reads up to limit bytes of resp's body and leaves the body

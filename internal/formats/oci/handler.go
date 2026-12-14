@@ -637,17 +637,19 @@ func (h *Handler) handleBlobs(c *gin.Context, repoName, imageName, digest string
 // blobAttempts are the ways to ask the upstream for a blob under route. With
 // the path in front of the API it is today's one request, "library/"
 // fallback included. With the path as the start of the image name, an HTML
-// page is never a layer, and while that layout is provisional today's request
-// follows; a blob decides no layout (R13).
+// page is never a layer. While that layout is provisional, today's request
+// goes first, and the image-name layout only when today's does not serve,
+// within its own bound; a blob decides no layout (R13).
 func blobAttempts(route upstreamImage, image, digest string) []repoproxy.UpstreamAttempt {
 	if !route.mode.Prefixed() {
 		return []repoproxy.UpstreamAttempt{blobAttempt(route, image, digest, false)}
 	}
-	attempts := []repoproxy.UpstreamAttempt{blobAttempt(route, image, digest, true)}
-	if route.retry != nil {
-		attempts = append(attempts, blobAttempt(*route.retry, image, digest, true))
+	prefixed := blobAttempt(route, image, digest, true)
+	if route.today == nil {
+		return []repoproxy.UpstreamAttempt{prefixed}
 	}
-	return attempts
+	prefixed.AnswerTimeout = repoproxy.OCIPathPrefixAttemptTimeout()
+	return []repoproxy.UpstreamAttempt{blobAttempt(*route.today, image, digest, true), prefixed}
 }
 
 func blobAttempt(form upstreamImage, image, digest string, rejectHTML bool) repoproxy.UpstreamAttempt {

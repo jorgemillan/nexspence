@@ -48,8 +48,8 @@ func TestServeGET_Attempts_HTMLRefusalSharedWithWaiters(t *testing.T) {
 			path := "/blobs/img/sha256:" + strings.Repeat("ab", 32)
 			opts := ServeOptions{Attempts: func(context.Context) []UpstreamAttempt {
 				return []UpstreamAttempt{
-					{Base: server.URL, Path: "/v2/rp/img" + strings.TrimPrefix(path, "/blobs/img"), RejectHTML: true},
 					{Path: "/v2/img" + strings.TrimPrefix(path, "/blobs/img"), RejectHTML: true},
+					{Base: server.URL, Path: "/v2/rp/img" + strings.TrimPrefix(path, "/blobs/img"), RejectHTML: true, AnswerTimeout: OCIPathPrefixAttemptTimeout()},
 				}
 			}}
 

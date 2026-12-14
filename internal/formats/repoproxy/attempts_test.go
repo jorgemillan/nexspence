@@ -21,10 +21,10 @@ import (
 )
 
 // A cache miss can be asked of the upstream in more than one way: an OCI proxy
-// whose remote_url path may be the start of the image name asks for
-// <host>/v2/<path>/<name>/... first and, while that layout is unconfirmed,
-// for <remote_url>/v2/<name>/... — today's request — when the first is not
-// served. These tests pin how ServeOptions.Attempts picks the answer.
+// whose remote_url path may be the start of the image name asks, while that
+// layout is unconfirmed, for <remote_url>/v2/<name>/... — today's request —
+// first and, only when that is not served, for <host>/v2/<path>/<name>/...
+// These tests pin how ServeOptions.Attempts picks the answer.
 
 const attemptLayer = "layer bytes served by the upstream"
 
@@ -101,16 +101,20 @@ func attemptRepo(remote string) *domain.Repository {
 	return repo
 }
 
-// provisional is the pair of attempts of an unconfirmed prefix layout: the
-// image-name layout under prefixBase, then today's request under remote_url.
+// provisional is the pair of attempts of an unconfirmed prefix layout:
+// today's request under remote_url, then the image-name layout under
+// prefixBase, with its own answer timeout.
 func provisional(prefixBase string, calls *atomic.Int32) func(context.Context) []repoproxy.UpstreamAttempt {
 	return func(context.Context) []repoproxy.UpstreamAttempt {
 		if calls != nil {
 			calls.Add(1)
 		}
 		return []repoproxy.UpstreamAttempt{
-			{Base: prefixBase, Path: "/v2/rp/img/blobs/" + attemptDigest, RejectHTML: true},
 			{Path: "/v2/img/blobs/" + attemptDigest, RejectHTML: true},
+			{
+				Base: prefixBase, Path: "/v2/rp/img/blobs/" + attemptDigest, RejectHTML: true,
+				AnswerTimeout: repoproxy.OCIPathPrefixAttemptTimeout(),
+			},
 		}
 	}
 }
@@ -181,9 +185,9 @@ func TestFetchUpstreamOnceAt_JoinsUnderBase(t *testing.T) {
 	}
 }
 
-// The image-name layout does not know the blob; today's request serves it,
-// and the cache keeps it under the client's name (CA19).
-func TestServeGET_Attempts_PrefixMissFallsBackToToday(t *testing.T) {
+// Today's request serves the blob: the image-name layout is never asked, and
+// the cache keeps it under the client's name (CA19).
+func TestServeGET_Attempts_TodayServesFirst(t *testing.T) {
 	useUnguardedUpstream(t)
 	prefix, today := attemptPaths()
 	up := newAttemptUpstream(t, map[string]http.HandlerFunc{prefix: registryMiss(blobUnknown), today: layer})
@@ -194,22 +198,22 @@ func TestServeGET_Attempts_PrefixMissFallsBackToToday(t *testing.T) {
 	w, _ := serveAttempt(t, d, repo, repoproxy.ServeOptions{Attempts: provisional(up.URL, &calls)}, false)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, attemptLayer, w.Body.String())
-	assert.Equal(t, []string{prefix, today}, up.requests())
+	assert.Equal(t, []string{today}, up.requests(), "one request: the image-name layout never goes out")
 	require.NotNil(t, cachedAttempt(t, d, repo), "today's answer is cached")
 
 	w, _ = serveAttempt(t, d, repo, repoproxy.ServeOptions{Attempts: provisional(up.URL, &calls)}, false)
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, attemptLayer, w.Body.String())
-	assert.Len(t, up.requests(), 2, "a cache hit asks nothing upstream")
+	assert.Len(t, up.requests(), 1, "a cache hit asks nothing upstream")
 	assert.Equal(t, int32(1), calls.Load(), "the attempts are only worked out on a cache miss")
 }
 
-// An HTML page is never a blob: the image-name layout's page is passed over,
-// and today's request serves the layer.
+// An HTML page is never a blob: today's page is passed over, and the
+// image-name layout serves the layer.
 func TestServeGET_Attempts_PrefixHTMLIsNotServed(t *testing.T) {
 	useUnguardedUpstream(t)
 	prefix, today := attemptPaths()
-	up := newAttemptUpstream(t, map[string]http.HandlerFunc{prefix: htmlPage, today: layer})
+	up := newAttemptUpstream(t, map[string]http.HandlerFunc{today: htmlPage, prefix: layer})
 	repo := attemptRepo(up.URL + "/rp")
 	d := makeDeps(repo)
 
@@ -219,10 +223,11 @@ func TestServeGET_Attempts_PrefixHTMLIsNotServed(t *testing.T) {
 	asset := cachedAttempt(t, d, repo)
 	require.NotNil(t, asset)
 	assert.Equal(t, int64(len(attemptLayer)), asset.SizeBytes, "the layer is cached, not the page")
+	assert.Equal(t, []string{today, prefix}, up.requests())
 }
 
-// The image-name layout answers like a registry (BLOB_UNKNOWN) and today's
-// request ends at a web page: the registry's answer reaches the client, and
+// Today's request ends at a web page and the image-name layout answers like a
+// registry (BLOB_UNKNOWN): the registry's answer reaches the client, and
 // nothing is cached (CA21).
 func TestServeGET_Attempts_RegistryAnswerBeatsHTML(t *testing.T) {
 	useUnguardedUpstream(t)
@@ -240,10 +245,12 @@ func TestServeGET_Attempts_RegistryAnswerBeatsHTML(t *testing.T) {
 			assert.Nil(t, cachedAttempt(t, d, repo), "no HTML is cached as a layer")
 		})
 	}
+	assert.Equal(t, []string{today, prefix, today, prefix}, up.requests(), "today's request first, every time")
 }
 
 // Neither layout serves the request, and both answer alike: the client gets
-// today's answer, as without the image-name layout.
+// today's answer, as without the image-name layout. Today's request goes out
+// first, so this is the first attempt winning a tie, not the last.
 func TestServeGET_Attempts_NeitherServesTodayWins(t *testing.T) {
 	useUnguardedUpstream(t)
 	prefix, today := attemptPaths()
@@ -267,6 +274,7 @@ func TestServeGET_Attempts_NeitherServesTodayWins(t *testing.T) {
 			w, _ := serveAttempt(t, makeDeps(repo), repo, repoproxy.ServeOptions{Attempts: provisional(up.URL, nil)}, false)
 			assert.Equal(t, tc.status, w.Code)
 			assert.Equal(t, tc.body, w.Body.String())
+			assert.Equal(t, []string{today, prefix}, up.requests())
 		})
 	}
 }
@@ -303,7 +311,7 @@ func TestServeGET_Attempts_HTMLOnlyIsBadGateway(t *testing.T) {
 }
 
 // A transport error is no registry answer: a registry answer beats it, and
-// two of them leave today's.
+// two of them leave today's, the first.
 func TestServeGET_Attempts_TransportErrors(t *testing.T) {
 	useUnguardedUpstream(t)
 	prefix, today := attemptPaths()
@@ -369,18 +377,25 @@ func TestServeGET_Attempts_PrefixFailureHidesUserinfo(t *testing.T) {
 	assert.Equal(t, remote+"/v2/img/blobs/"+attemptDigest, disp.events[0].Asset["upstream"])
 }
 
-// A 304 to the client's own validator serves the request.
+// A 304 to the client's own validator serves the request, in either layout.
 func TestServeGET_Attempts_NotModifiedServes(t *testing.T) {
 	useUnguardedUpstream(t)
 	prefix, today := attemptPaths()
-	up := newAttemptUpstream(t, map[string]http.HandlerFunc{
-		prefix: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotModified) },
-		today:  layer,
+	notModified := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotModified) }
+	t.Run("today's request", func(t *testing.T) {
+		up := newAttemptUpstream(t, map[string]http.HandlerFunc{today: notModified, prefix: layer})
+		repo := attemptRepo(up.URL + "/rp")
+		_, c := serveAttempt(t, makeDeps(repo), repo, repoproxy.ServeOptions{Attempts: provisional(up.URL, nil)}, false, "If-None-Match", `"abc"`)
+		assert.Equal(t, http.StatusNotModified, c.Writer.Status())
+		assert.Equal(t, []string{today}, up.requests())
 	})
-	repo := attemptRepo(up.URL + "/rp")
-	_, c := serveAttempt(t, makeDeps(repo), repo, repoproxy.ServeOptions{Attempts: provisional(up.URL, nil)}, false, "If-None-Match", `"abc"`)
-	assert.Equal(t, http.StatusNotModified, c.Writer.Status())
-	assert.Equal(t, []string{prefix}, up.requests())
+	t.Run("image-name layout", func(t *testing.T) {
+		up := newAttemptUpstream(t, map[string]http.HandlerFunc{today: registryMiss(blobUnknown), prefix: notModified})
+		repo := attemptRepo(up.URL + "/rp")
+		_, c := serveAttempt(t, makeDeps(repo), repo, repoproxy.ServeOptions{Attempts: provisional(up.URL, nil)}, false, "If-None-Match", `"abc"`)
+		assert.Equal(t, http.StatusNotModified, c.Writer.Status())
+		assert.Equal(t, []string{today, prefix}, up.requests())
+	})
 }
 
 // Each attempt carries the credentials today's request carries, and runs its
@@ -401,8 +416,8 @@ func TestServeGET_Attempts_CredentialsPerAttempt(t *testing.T) {
 		}
 	}
 	up = newAttemptUpstream(t, map[string]http.HandlerFunc{
-		prefix: bearer("prefix-scope", registryMiss(blobUnknown)),
-		today:  bearer("today-scope", layer),
+		today:  bearer("today-scope", registryMiss(blobUnknown)),
+		prefix: bearer("prefix-scope", layer),
 		"/token": func(w http.ResponseWriter, r *http.Request) {
 			tokens.Add(1)
 			w.Header().Set("Content-Type", "application/json")
@@ -419,11 +434,11 @@ func TestServeGET_Attempts_CredentialsPerAttempt(t *testing.T) {
 
 	seen, auth := up.requests(), up.authorizations()
 	require.Len(t, seen, 6)
-	assert.Equal(t, []string{prefix, "/token?scope=prefix-scope&service=registry", prefix, today, "/token?scope=today-scope&service=registry", today}, seen)
-	assert.True(t, strings.HasPrefix(auth[0], "Basic "), "the image-name layout carries the proxy's credential: same host")
-	assert.Equal(t, "Bearer prefix-scope", auth[2])
-	assert.True(t, strings.HasPrefix(auth[3], "Basic "), "today's request starts from the proxy's credential, not the other token")
-	assert.Equal(t, "Bearer today-scope", auth[5])
+	assert.Equal(t, []string{today, "/token?scope=today-scope&service=registry", today, prefix, "/token?scope=prefix-scope&service=registry", prefix}, seen)
+	assert.True(t, strings.HasPrefix(auth[0], "Basic "), "today's request carries the proxy's credential")
+	assert.Equal(t, "Bearer today-scope", auth[2])
+	assert.True(t, strings.HasPrefix(auth[3], "Basic "), "the image-name layout starts from the proxy's credential, not the other token: same host")
+	assert.Equal(t, "Bearer prefix-scope", auth[5])
 }
 
 // One attempt shaped like today's request — remote_url, today's path and its

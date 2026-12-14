@@ -13,8 +13,8 @@ import (
 )
 
 // Referrers of a proxy whose remote_url path is the start of the image name:
-// the same layout as its manifests, a fallback to today's request while that
-// layout is provisional, and still never an absence made up from a failure.
+// the same layout as its manifests, today's request first while that layout
+// is provisional, and still never an absence made up from a failure.
 
 func referrersTarget(image string) string {
 	return "/v2/" + image + "/referrers/" + digest(pathPrefixManifest)
@@ -42,13 +42,14 @@ func TestReferrers_PathPrefix_Shape(t *testing.T) {
 	assert.Equal(t, pathPrefixIndex, w.Body.String())
 	assert.Equal(t, []string{
 		"GET " + gar.prefix + "/v2/",
+		"GET " + gar.prefix + "/v2/img/referrers/" + digest(pathPrefixManifest),
 		"GET /v2/" + gar.named("img") + "/referrers/" + digest(pathPrefixManifest),
-	}, gar.requests())
+	}, gar.requests(), "probe, today's request (a web page), then the image-name layout")
 }
 
 // A registry under the remote_url path, with nothing at <path>/v2/: today's
-// request lists the referrers after one attempt in the image-name layout, and
-// the layout is still undecided (CA19).
+// request lists the referrers, the image-name layout never asked, and the
+// layout is still undecided (CA19).
 func TestReferrers_PathPrefix_ProvisionalFallsBackToToday(t *testing.T) {
 	reg := newPathRegistry(t, &pathRegistry{prefix: freshPath("/rp"), image: "img", root: http.NotFound})
 	r, _ := setupWithDeps(pathProxyRepo(reg.remote()))
@@ -59,14 +60,20 @@ func TestReferrers_PathPrefix_ProvisionalFallsBackToToday(t *testing.T) {
 	assert.Equal(t, pathPrefixIndex, w.Body.String())
 	assert.Equal(t, []string{
 		"GET " + reg.prefix + "/v2/",
-		other + "referrers/" + digest(pathPrefixManifest),
 		"GET " + reg.prefix + "/v2/img/referrers/" + digest(pathPrefixManifest),
-	}, reg.requests(), "a 404 in the image-name layout is retried before it reads as an empty index")
+	}, reg.requests(), "one request, as the base makes, after the probe")
+	for _, seen := range reg.requests() {
+		assert.NotContains(t, seen, other)
+	}
 
+	// Still provisional: a missing manifest goes out as today's request and
+	// then in the image-name layout (settled in front, it would go out once).
 	reg.reset()
-	require.Equal(t, http.StatusOK, registryRequest(r, http.MethodGet, "/v2/img/manifests/1").Code)
-	assert.Equal(t, []string{other + "manifests/1", "GET " + reg.prefix + "/v2/img/manifests/1"}, reg.requests(),
-		"still provisional after the referrers")
+	require.Equal(t, http.StatusNotFound, registryRequest(r, http.MethodGet, "/v2/no/manifests/1").Code)
+	assert.Equal(t, []string{
+		"GET " + reg.prefix + "/v2/no/manifests/1",
+		"GET /v2/" + strings.TrimPrefix(reg.prefix, "/") + "/no/manifests/1",
+	}, reg.requests(), "still provisional after the referrers")
 }
 
 // GAR has no such image and today's request ends at a web page: the
@@ -78,6 +85,11 @@ func TestReferrers_PathPrefix_GARMissIsEmptyIndex(t *testing.T) {
 	r, _ := setupWithDeps(pathProxyRepo(gar.remote()))
 
 	requireEmptyIndex(t, registryRequest(r, http.MethodGet, referrersTarget("other")))
+	assert.Equal(t, []string{
+		"GET " + gar.prefix + "/v2/",
+		"GET " + gar.prefix + "/v2/other/referrers/" + digest(pathPrefixManifest),
+		"GET /v2/" + gar.named("other") + "/referrers/" + digest(pathPrefixManifest),
+	}, gar.requests(), "today's web page is no failure to look; the image-name layout's 404 is the answer")
 }
 
 // A refusal in the image-name layout is a refusal, whatever today's request

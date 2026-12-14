@@ -217,14 +217,26 @@ the proxy asks for `<host>/v2/PROJECT/REPO/<image>/...`.
 
 That second reading is **provisional** until a manifest is served that way:
 
-- A request it does not serve is tried once more with the path in front, and a
-  manifest served that way settles the proxy on the path in front.
+- Each request first goes out as before, with the path in front of `/v2/`. Only
+  when that does not serve it does it go out once more with the path as the
+  start of the image name, and that second request has 5 seconds to answer.
+  A manifest served the first way settles the proxy on the path in front; one
+  served the second way confirms the image-name reading, and from then on each
+  request goes out once, that way.
 - An upstream that serves its images under the path but does not answer
   `<remote_url>/v2/` like a registry (a reverse proxy that only forwards image
-  paths, say) costs one extra request on its first pull, and nothing after it.
+  paths, say) costs only the probe: its first manifest is served as before and
+  settles the path in front.
+- Until a manifest confirms it, an Artifact Registry proxy pays the request as
+  before (the redirect to a Cloud console page) ahead of each request in the
+  image-name form. Blobs and referrers never confirm the reading, so after a
+  restart a proxy whose manifests are cached keeps paying it until the next
+  manifest that is not cached.
 - When neither way serves the request, the client gets the registry's own
   answer — for Artifact Registry, its `404 MANIFEST_UNKNOWN` — never the web
-  page, and no web page is cached as a layer.
+  page, and no web page is cached as a layer. When both answer alike, or the
+  second gets no answer in its 5 seconds, the client gets the first answer, as
+  before.
 
 What the proxy learns is kept in memory, per `remote_url` and per process:
 
@@ -241,8 +253,11 @@ A `remote_url` without a path, or whose path has a `.` or `..` segment, a query
 or a fragment, is never probed and works exactly as before. A Docker Hub proxy
 with a path does not apply the `library/` fallback to the image-name form.
 
-Each detection, confirmation and retry is logged with the repository, scheme,
-host, path, mode and HTTP status — never the credential.
+Each detection, confirmation and settlement is logged, and so are the first
+request that goes out in the image-name form after the request as before and
+the first one of those that gets no answer in its 5 seconds, once per
+`remote_url`. Each line carries the repository, scheme, host, path, mode and
+HTTP status — never the credential.
 
 ## 5. The `docker` and `oci` format labels
 
@@ -321,7 +336,7 @@ authenticate rather than told it may not.
 | `403 Forbidden` on pull | Anonymous access disabled and no credentials were sent | `docker login`, or enable `allowAnonymous` for read-only use |
 | `405 Method Not Allowed` | Pushing into a proxy repository | Proxy repositories are read-only |
 | `401 insufficient_scope` from the upstream | Official image short name not resolved | Use the `library/` form, or rely on the built-in fallback |
-| `manifest unknown` from a proxy with a path in `remote_url` | The image is not where that layout puts it, or the probe got no answer | Check the proxy's log lines for the detected mode; see "A path in `remote_url`" in section 4 |
+| `manifest unknown` from a proxy with a path in `remote_url` | The image is not where either reading of the path puts it, the probe got no answer, or the image-name form got no answer in its 5 seconds | Check the proxy's log lines for the detected mode; see "A path in `remote_url`" in section 4 |
 | `blob unknown` on push | The blob was never uploaded | Let the client complete the upload session; do not reuse an expired upload URL |
 | `429 Too Many Requests` | The rate limit is per client address | See the rate-limit settings in `config.yaml.example` |
 | Helm push fails with `401` | `helm registry login` was not run, or used a different host | Log in to the exact host and port you push to |

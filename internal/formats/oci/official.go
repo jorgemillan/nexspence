@@ -44,10 +44,12 @@ type upstreamImage struct {
 	base string
 	// mode is the layout this name was resolved for.
 	mode repoproxy.OCIPathMode
-	// retry is today's request — remote_url, the client's name and its
-	// "library/" fallback — tried once when the image-name layout is still
-	// provisional and does not serve the request.
-	retry *upstreamImage
+	// today is today's request — remote_url, the client's name and its
+	// "library/" fallback — while the image-name layout is provisional. It
+	// is the first to go out; the image-name layout (this upstreamImage)
+	// follows only when today's request does not serve. Nil once the layout
+	// is decided either way, or undecided.
+	today *upstreamImage
 }
 
 // resolveUpstreamRoute reads the proxy's remote_url path the way the upstream
@@ -57,7 +59,9 @@ type upstreamImage struct {
 // called only right before a request goes upstream, never for a cache hit.
 //
 // The image-name layout has no "library/" fallback and learns nothing: there
-// the upstream's name is always <path>/<image>.
+// the upstream's name is always <path>/<image>. While it is provisional, the
+// route carries today's request too (upstreamImage.today), and each caller
+// asks that one first.
 func resolveUpstreamRoute(ctx context.Context, repo *domain.Repository, image string, today upstreamImage) upstreamImage {
 	prefix, ok := repoproxy.OCIPathPrefix(repo)
 	if !ok {
@@ -77,7 +81,7 @@ func resolveUpstreamRoute(ctx context.Context, repo *domain.Repository, image st
 	}
 	route := upstreamImage{base: root, primary: prefix + "/" + image, mode: mode}
 	if mode == repoproxy.OCIPathPrefixProvisional {
-		route.retry = &today
+		route.today = &today
 	}
 	return route
 }

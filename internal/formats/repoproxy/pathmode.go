@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nexspence-oss/nexspence/internal/domain"
@@ -36,9 +37,11 @@ import (
 //
 // So the first request that needs the upstream asks <remote_url>/v2/ once. A
 // registry answer there means the path is in front of the API; anything else
-// means the path is the start of the image name — provisionally, until a
-// manifest served under that layout confirms it. The answer is remembered per
-// remote_url for the life of the process.
+// means the path may be the start of the image name — provisionally, until a
+// manifest served under that layout confirms it. Meanwhile every request goes
+// out as always first, so what is served today is still served the same way;
+// a manifest served that way settles the path in front. The answer is
+// remembered per remote_url for the life of the process.
 
 // OCIPathMode is how an OCI proxy reads the path of its remote_url.
 type OCIPathMode int
@@ -47,9 +50,11 @@ const (
 	// OCIPathFront serves the API under the path: <remote_url>/v2/<name>/...,
 	// as always.
 	OCIPathFront OCIPathMode = iota
-	// OCIPathPrefixProvisional reads the path as the start of the image name,
-	// <host>/v2/<path>/<name>/..., until a manifest confirms it. A request that
-	// is not served that way is tried once more with the path in front.
+	// OCIPathPrefixProvisional may read the path as the start of the image
+	// name, <host>/v2/<path>/<name>/..., until a manifest confirms it. Each
+	// request goes out first as always, with the path in front, and only
+	// when that is not served once more with the path as the start of the
+	// image name, within OCIPathPrefixAttemptTimeout.
 	OCIPathPrefixProvisional
 	// OCIPathPrefixConfirmed reads the path as the start of the image name: a
 	// manifest was served that way.
@@ -92,6 +97,9 @@ type ociPathEntry struct {
 	// retryNoted records that the second attempt was logged for this
 	// remote_url.
 	retryNoted bool
+	// timeoutNoted records that the second attempt's bound running out was
+	// logged for this remote_url.
+	timeoutNoted bool
 }
 
 // ociPathProbeCall is a probe in flight. Requests for the same remote_url wait
@@ -401,8 +409,8 @@ func ConfirmOCIPathPrefix(ctx context.Context, repo *domain.Repository) {
 }
 
 // SettleOCIPathFront records that a manifest was served with the path in front
-// of the API after the other layout was not. Only a provisional layout
-// changes.
+// of the API, today's request, while the image-name layout was provisional.
+// Only a provisional layout changes.
 func SettleOCIPathFront(ctx context.Context, repo *domain.Repository) {
 	transitionOCIPath(ctx, repo, OCIPathFront, "oci remote_url path settled in front of the registry API")
 }
@@ -424,25 +432,78 @@ func transitionOCIPath(ctx context.Context, repo *domain.Repository, to OCIPathM
 	}
 }
 
-// NoteOCIPathRetry logs, once per remote_url, that a request not served with
-// the path as the start of the image name is tried again with it in front.
+// NoteOCIPathRetry logs, once per remote_url, that a request today's layout
+// did not serve is tried again with the path as the start of the image name.
 func NoteOCIPathRetry(ctx context.Context, repo *domain.Repository) {
+	noteOCIPathOnce(ctx, repo, func(e *ociPathEntry) *bool { return &e.retryNoted },
+		"oci remote_url path: today's request did not serve, trying the path as the start of the image name")
+}
+
+// NoteOCIPathPrefixTimeout logs, once per remote_url, that the attempt with
+// the path as the start of the image name got no answer within
+// OCIPathPrefixAttemptTimeout, so today's answer stands. It changes no layout.
+func NoteOCIPathPrefixTimeout(ctx context.Context, repo *domain.Repository) {
+	noteOCIPathOnce(ctx, repo, func(e *ociPathEntry) *bool { return &e.timeoutNoted },
+		"oci remote_url path: no answer in time with the path as the start of the image name; today's answer stands")
+}
+
+// noteOCIPathOnce logs msg for a provisional layout once per remote_url, as
+// flag of its entry records. A remote_url past the memory's cap is logged
+// every time.
+func noteOCIPathOnce(ctx context.Context, repo *domain.Repository, flag func(*ociPathEntry) *bool, msg string) {
 	remote, key, ok := ociPathKeyOf(repo)
 	if !ok {
 		return
 	}
 	ociPaths.mu.Lock()
-	e, found := ociPaths.modes[key]
-	if found {
-		if e.retryNoted {
+	if e, found := ociPaths.modes[key]; found {
+		noted := flag(e)
+		if *noted {
 			ociPaths.mu.Unlock()
 			return
 		}
-		e.retryNoted = true
+		*noted = true
 	}
 	ociPaths.mu.Unlock()
-	logOCIPath(ctx, repo, remote, "oci remote_url path: trying the request again with the path in front of the registry API",
-		OCIPathPrefixProvisional, ociPathProbe{}, false)
+	logOCIPath(ctx, repo, remote, msg, OCIPathPrefixProvisional, ociPathProbe{}, false)
+}
+
+// ociPathPrefixAttemptTimeout bounds, while the image-name layout is
+// provisional, how long its attempt waits for the answer's headers, its own
+// token flow included. It is atomic so that a test lowering it does not race
+// a request reading it.
+var ociPathPrefixAttemptTimeout atomic.Int64
+
+func init() { ociPathPrefixAttemptTimeout.Store(int64(5 * time.Second)) }
+
+// OCIPathPrefixAttemptTimeout is how long the attempt with the path as the
+// start of the image name waits for its answer while that layout is
+// provisional. A confirmed layout has no bound of its own.
+func OCIPathPrefixAttemptTimeout() time.Duration {
+	return time.Duration(ociPathPrefixAttemptTimeout.Load())
+}
+
+// SetOCIPathPrefixAttemptTimeoutForTest sets OCIPathPrefixAttemptTimeout and
+// returns what puts the previous value back. For tests only.
+func SetOCIPathPrefixAttemptTimeoutForTest(d time.Duration) (restore func()) {
+	prev := ociPathPrefixAttemptTimeout.Swap(int64(d))
+	return func() { ociPathPrefixAttemptTimeout.Store(prev) }
+}
+
+// BoundAnswer bounds the wait for an answer, not the body that follows it.
+// actx is canceled when limit runs out before answered is called; answered
+// stops the clock once the request returned and reports whether it had run
+// out. release cancels actx once the body is done with. A limit of zero or
+// less bounds nothing: actx is ctx, and release leaves it alone.
+func BoundAnswer(ctx context.Context, limit time.Duration) (actx context.Context, answered func() (expired bool), release func()) {
+	if limit <= 0 {
+		return ctx, func() bool { return false }, func() {}
+	}
+	actx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(limit, cancel)
+	// Stop is false once the timer fired, or is firing: the bound ran out.
+	answered = sync.OnceValue(func() bool { return !timer.Stop() })
+	return actx, answered, cancel
 }
 
 func ociPathKeyOf(repo *domain.Repository) (remote, key string, ok bool) {

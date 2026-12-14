@@ -12,8 +12,9 @@ import (
 )
 
 // A cached tag revalidated while the image-name layout is still provisional:
-// the upstream's 304 in that layout serves the request and confirms it, so
-// the next miss goes out once.
+// today's request goes first and is not served; the upstream's 304 in the
+// image-name layout serves the request and confirms it, so the next miss goes
+// out once.
 func TestProxyManifest_PathPrefix_RevalidationNotModifiedConfirms(t *testing.T) {
 	prefix := freshPath("/proj") + "/repo"
 	named := "/v2/" + strings.TrimPrefix(prefix, "/") + "/"
@@ -60,8 +61,8 @@ func TestProxyManifest_PathPrefix_RevalidationNotModifiedConfirms(t *testing.T) 
 	w := registryRequest(r, http.MethodGet, "/v2/img/manifests/1")
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, pathPrefixManifest, w.Body.String())
-	assert.Equal(t, []string{prefix + "/v2/", named + "img/manifests/1"}, taken(),
-		"the probe (404: provisional), then the 304 in the image-name layout, and no second attempt")
+	assert.Equal(t, []string{prefix + "/v2/", prefix + "/v2/img/manifests/1", named + "img/manifests/1"}, taken(),
+		"the probe (404: provisional), today's request (404), then the 304 in the image-name layout")
 
 	w = registryRequest(r, http.MethodGet, "/v2/missing/manifests/1")
 	require.Equal(t, http.StatusNotFound, w.Code)

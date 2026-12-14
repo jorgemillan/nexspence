@@ -61,7 +61,8 @@ func (h *Handler) proxyManifest(c *gin.Context, repo *domain.Repository, image, 
 	}
 	// Network verification must not retain an advisory-lock connection. The
 	// layout of a remote_url path is only worked out now that the upstream is
-	// needed; a provisional one is checked both ways and decided by neither.
+	// needed; a provisional one is checked today's way first, and decided by
+	// neither.
 	if repairErr != nil && !h.manifestAvailableUpstream(ctx, repo, resolveUpstreamRoute(ctx, repo, image, upImage), cached.ContentType, body) {
 		return repairErr
 	}
@@ -141,6 +142,9 @@ type manifestFetch struct {
 	upPath, statusPath string
 	// shaped reports a registry's answer (repoproxy.RegistryShaped).
 	shaped bool
+	// expired reports an attempt whose bound ran out before its answer: no
+	// answer, and no registry's.
+	expired bool
 }
 
 // served reports whether the answer serves the request: a verified manifest,
@@ -160,44 +164,64 @@ func (f *manifestFetch) close() {
 }
 
 // fetchManifestUpstream asks the upstream for the manifest the way route
-// says. While the image-name layout is provisional and does not serve the
-// request, today's request is tried once: the layout is confirmed by a
-// manifest served the first way, and settled on today's by one served the
-// second. When neither serves it, the registry's answer is preferred over one
-// that is not; between two alike, today's — what the client always got. Each
-// attempt is read and let go (manifestAttempt) before the next goes out.
+// says. While the image-name layout is provisional, today's request goes out
+// first: a manifest served that way settles the path in front, and the
+// image-name layout is not asked. Only when today's request does not serve is
+// the image-name layout asked, once, within OCIPathPrefixAttemptTimeout; a
+// manifest served that way confirms it. When neither serves, a registry's
+// answer beats one that is not, and between two alike today's stands — what
+// the client always got. Each attempt is read and let go (manifestAttempt)
+// before the next goes out.
 func (h *Handler) fetchManifestUpstream(ctx context.Context, repo *domain.Repository, image, ref string,
 	route upstreamImage, hdr http.Header, compatible bool,
 ) *manifestFetch {
-	first := manifestAttempt(ctx, repo, image, ref, route, hdr)
-	if route.retry == nil {
-		return first
+	if route.today == nil {
+		return manifestAttempt(ctx, repo, image, ref, route, hdr, 0)
 	}
-	if first.served(compatible) {
-		repoproxy.ConfirmOCIPathPrefix(ctx, repo)
-		return first
+	today := manifestAttempt(ctx, repo, image, ref, *route.today, hdr, 0)
+	if today.served(compatible) {
+		repoproxy.SettleOCIPathFront(ctx, repo)
+		return today
 	}
 	repoproxy.NoteOCIPathRetry(ctx, repo)
-	second := manifestAttempt(ctx, repo, image, ref, *route.retry, hdr)
-	if second.served(compatible) {
-		repoproxy.SettleOCIPathFront(ctx, repo)
-		first.close()
-		return second
+	prefixed := manifestAttempt(ctx, repo, image, ref, route, hdr, repoproxy.OCIPathPrefixAttemptTimeout())
+	if prefixed.expired {
+		repoproxy.NoteOCIPathPrefixTimeout(ctx, repo)
 	}
-	if first.shaped && !second.shaped {
-		second.close()
-		return first
+	if prefixed.served(compatible) {
+		repoproxy.ConfirmOCIPathPrefix(ctx, repo)
+		today.close()
+		return prefixed
 	}
-	first.close()
-	return second
+	if prefixed.shaped && !today.shaped {
+		today.close()
+		return prefixed
+	}
+	prefixed.close()
+	return today
 }
 
+// errNoUpstreamAnswerInTime is the failure of an attempt whose bound ran out:
+// a manifest or a referrers lookup.
+var errNoUpstreamAnswerInTime = errors.New("no answer from the upstream in time")
+
 // manifestAttempt asks the upstream for the manifest under form, through its
-// own token flow, and verifies a 200.
-func manifestAttempt(ctx context.Context, repo *domain.Repository, image, ref string, form upstreamImage, hdr http.Header) *manifestFetch {
-	resp, used, err := fetchUpstreamForImage(ctx, repo, form, image, "/manifests/"+ref, "", hdr)
-	used.retry = nil
-	f := &manifestFetch{err: err, reported: err, upImage: used}
+// own token flow, and verifies a 200. A positive limit bounds the wait for the
+// answer, token flow included, but not the read of its body.
+func manifestAttempt(ctx context.Context, repo *domain.Repository, image, ref string, form upstreamImage, hdr http.Header,
+	limit time.Duration,
+) *manifestFetch {
+	actx, answered, release := repoproxy.BoundAnswer(ctx, limit)
+	defer release()
+	resp, used, err := fetchUpstreamForImage(actx, repo, form, image, "/manifests/"+ref, "", hdr)
+	if answered() {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		resp, err = nil, errNoUpstreamAnswerInTime
+	}
+	used.today = nil
+	f := &manifestFetch{err: err, reported: err, upImage: used, expired: errors.Is(err, errNoUpstreamAnswerInTime)}
 	if form.base == "" {
 		f.upPath = "/v2/" + form.primary + "/manifests/" + ref
 		f.statusPath = "/v2/" + image + "/manifests/" + ref
@@ -311,27 +335,41 @@ func (h *Handler) storeFetchedManifest(ctx context.Context, c *gin.Context, repo
 // these bytes for this image. The name the upstream knows the image under is
 // tried first, and the fallback name — the "library/" form of a Docker Hub
 // official image (#757) — only when the upstream does not know the first.
-// A provisional image-name layout is followed by today's request; neither
-// decides the layout.
+// While the image-name layout is provisional, today's request goes first
+// and the image-name layout, within OCIPathPrefixAttemptTimeout, only when
+// today's does not match; neither decides the layout.
 func (h *Handler) manifestAvailableUpstream(ctx context.Context, repo *domain.Repository, upImage upstreamImage, ct string, body *manifestBody) bool {
+	var limit time.Duration
+	if upImage.today != nil {
+		if h.manifestAvailableUpstream(ctx, repo, *upImage.today, ct, body) {
+			return true
+		}
+		limit = repoproxy.OCIPathPrefixAttemptTimeout()
+	}
 	ref := "sha256:" + body.sha256
-	if h.manifestMatchesUpstream(ctx, repo, upImage.base, upImage.primary, ref, ct, body) {
+	if h.manifestMatchesUpstream(ctx, repo, upImage.base, upImage.primary, ref, ct, body, limit) {
 		return true
 	}
-	if upImage.fallback != "" && h.manifestMatchesUpstream(ctx, repo, upImage.base, upImage.fallback, ref, ct, body) {
-		return true
-	}
-	if upImage.retry == nil {
-		return false
-	}
-	return h.manifestAvailableUpstream(ctx, repo, *upImage.retry, ct, body)
+	return upImage.fallback != "" && h.manifestMatchesUpstream(ctx, repo, upImage.base, upImage.fallback, ref, ct, body, limit)
 }
 
 // manifestMatchesUpstream reports whether the upstream serves exactly these
 // bytes for the image under the given name, joined to base (empty is
-// remote_url).
-func (h *Handler) manifestMatchesUpstream(ctx context.Context, repo *domain.Repository, base, image, ref, ct string, body *manifestBody) bool {
-	resp, err := repoproxy.FetchUpstreamOnceAt(ctx, repo, base, "/v2/"+image+"/manifests/"+ref, "", http.Header{"Accept": []string{ct}})
+// remote_url). A positive limit bounds the wait for the answer; when it runs
+// out, the bytes do not match.
+func (h *Handler) manifestMatchesUpstream(ctx context.Context, repo *domain.Repository, base, image, ref, ct string, body *manifestBody,
+	limit time.Duration,
+) bool {
+	actx, answered, release := repoproxy.BoundAnswer(ctx, limit)
+	defer release()
+	resp, err := repoproxy.FetchUpstreamOnceAt(actx, repo, base, "/v2/"+image+"/manifests/"+ref, "", http.Header{"Accept": []string{ct}})
+	if answered() {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		repoproxy.NoteOCIPathPrefixTimeout(ctx, repo)
+		return false
+	}
 	if err != nil {
 		return false
 	}
