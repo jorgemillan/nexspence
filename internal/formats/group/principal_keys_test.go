@@ -44,7 +44,11 @@ import (
 // "audit_repo" carries the repository name, remote_auth and upstream host for
 // the audit event of a repository create or update (REST API only); format
 // handlers, and so group members, never see or read it.
-var nonPrincipalAuthKeys = map[string]bool{"audit_source": true, "audit_repo": true}
+//
+// "audit_blobstore" carries a gcs blob store's name, credential mode and
+// endpoint host for the audit event of a blob store admin call; like
+// "audit_repo", it never reaches a format handler.
+var nonPrincipalAuthKeys = map[string]bool{"audit_source": true, "audit_repo": true, "audit_blobstore": true}
 
 // TestPrincipalKeys_CoverEveryKeyTheAuthLayerSets pins the group's copy list
 // against the auth layer's own: every key the auth layer sets that is part of

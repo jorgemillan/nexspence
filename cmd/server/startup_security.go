@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/nexspence-oss/nexspence/internal/api"
 	"github.com/nexspence-oss/nexspence/internal/cloudauth"
@@ -9,6 +11,7 @@ import (
 	"github.com/nexspence-oss/nexspence/internal/formats/terraform"
 	"github.com/nexspence-oss/nexspence/internal/logger"
 	"github.com/nexspence-oss/nexspence/internal/netguard"
+	"github.com/nexspence-oss/nexspence/internal/storage"
 )
 
 // checkStartupSecurity refuses to boot on a configuration that would leave a
@@ -57,6 +60,14 @@ func checkStartupSecurity(cfg *config.Config, log logger.Logger) error {
 	// operator never meant, so it refuses to boot. Validated even with the
 	// provider off, so a typo surfaces before it is switched on.
 	if err := configureCloudAuth(cfg, log); err != nil {
+		return err
+	}
+
+	// A default gcs store on the server's identity is held to that policy,
+	// so it is checked once the policy is in place: with the provider off or
+	// the endpoint off the list, the store could never get a token, and the
+	// server would only fail later, on the first artifact.
+	if err := checkGCSStorage(cfg, log); err != nil {
 		return err
 	}
 
@@ -131,5 +142,28 @@ func configureCloudAuth(cfg *config.Config, log logger.Logger) error {
 		log.Info("outbound.cloud_auth.gcp is enabled — proxies with remote_auth \"gcp\" send the server's Google access token to these hosts",
 			"allowed_hosts", cloudauth.Current().AllowedHosts)
 	}
+	return nil
+}
+
+// checkGCSStorage validates storage.gcs.* when the default blob store is gcs,
+// with the rules a gcs store created through the API is held to (bucket name,
+// a service account key and nothing else, anonymous only with an endpoint,
+// and for the server's ADC the GCP provider enabled with the endpoint listed).
+// Nothing the settings name is contacted. The error names the setting and
+// never repeats its value.
+func checkGCSStorage(cfg *config.Config, log logger.Logger) error {
+	if cfg.Storage.DefaultType != "gcs" {
+		return nil
+	}
+	gcs := desiredGCSConfig(cfg.Storage.GCS)
+	if err := storage.ValidateGCSConfig(gcs, cloudauth.Current(), storage.GCSValidateOptions{}); err != nil {
+		var ce *storage.GCSConfigError
+		if errors.As(err, &ce) && !strings.HasPrefix(ce.Key, "outbound.") {
+			return fmt.Errorf("invalid storage.gcs.%s", ce.Error())
+		}
+		return fmt.Errorf("invalid storage.gcs settings: %w", err)
+	}
+	log.Infow("storage.gcs settings accepted", "mode", storage.GCSMode(gcs), "bucket", cfg.Storage.GCS.Bucket,
+		"endpoint_host", storage.GCSEndpointHost(gcs))
 	return nil
 }

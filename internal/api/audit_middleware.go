@@ -68,6 +68,15 @@ func AuditMiddleware(log logger.Logger, auditRepo repository.AuditRepo) gin.Hand
 			}
 			entityName = mergeAuditRepo(ctxData, entityName, repo)
 		}
+		// Merge audit_blobstore (set by the blob store handlers for a gcs
+		// store, before validating): the store's name, credential mode and
+		// endpoint host, never the credential or the endpoint itself.
+		if bs, ok := c.Get("audit_blobstore"); ok {
+			if ctxData == nil {
+				ctxData = map[string]any{}
+			}
+			entityName = mergeAuditBlobStore(ctxData, entityName, bs)
+		}
 
 		e := &domain.AuditEvent{
 			UserID:     strPtr(userIDStr),
@@ -99,6 +108,20 @@ func mergeAuditRepo(ctxData map[string]any, entityName string, published any) st
 	return entityName
 }
 
+// mergeAuditBlobStore folds what a blob store handler published into ctxData
+// and returns the entity name, taken from the published one when the route
+// carried none (the create POST).
+func mergeAuditBlobStore(ctxData map[string]any, entityName string, published any) string {
+	data, _ := published.(map[string]any)
+	for k, v := range data {
+		ctxData[k] = v
+	}
+	if name, _ := data["blobstore"].(string); entityName == "" && name != "" {
+		return name
+	}
+	return entityName
+}
+
 func isAuditablePath(path string) bool {
 	prefixes := []string{
 		"/service/rest/v1/repositories",
@@ -107,6 +130,7 @@ func isAuditablePath(path string) bool {
 		"/service/rest/v1/security/privileges",
 		"/service/rest/v1/security/content-selectors",
 		"/service/rest/v1/blobstores",
+		"/api/v1/blobstores",
 		"/service/rest/v1/cleanup-policies",
 		"/api/v1/webhooks",
 		"/api/v1/browse/",
@@ -171,6 +195,15 @@ func classifyPath(method, path string, c *gin.Context) (domainStr, action, entit
 		domainStr = "BLOBSTORE"
 		entityType = "BLOBSTORE"
 		entityName = c.Param("name")
+	case strings.HasPrefix(path, "/api/v1/blobstores/"):
+		// Maintenance calls: the action still comes from the method, the
+		// call itself goes in the context.
+		domainStr = "BLOBSTORE"
+		entityType = "BLOBSTORE"
+		entityName = c.Param("name")
+		if op := blobStoreOperation(path); op != "" {
+			ctxData["operation"] = op
+		}
 	case strings.HasPrefix(path, "/service/rest/v1/cleanup-policies"):
 		domainStr = "CLEANUP"
 		entityType = "CLEANUP_POLICY"
@@ -208,6 +241,19 @@ func classifyPath(method, path string, c *gin.Context) (domainStr, action, entit
 		action = method
 	}
 	return domainStr, action, entityType, entityName, ctxData
+}
+
+// blobStoreOperation names the /api/v1/blobstores maintenance call path is.
+func blobStoreOperation(path string) string {
+	switch {
+	case path == "/api/v1/blobstores/test":
+		return "test"
+	case path == "/api/v1/blobstores/recompute-usage":
+		return "recompute-usage"
+	case strings.HasSuffix(path, "/compact"):
+		return "compact"
+	}
+	return ""
 }
 
 func strPtr(s string) *string {

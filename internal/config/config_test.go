@@ -597,7 +597,7 @@ func TestValidateStorage(t *testing.T) {
 		{"azure", false},
 		{"S3", true},
 		{"azue", true},
-		{"gcs", true},
+		{"gcs", false},
 	} {
 		err := ValidateStorage(StorageConfig{DefaultType: tc.typ})
 		if tc.wantErr {

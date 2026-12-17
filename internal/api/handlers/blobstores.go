@@ -2,15 +2,19 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/nexspence-oss/nexspence/internal/cloudauth"
 	"github.com/nexspence-oss/nexspence/internal/domain"
 	"github.com/nexspence-oss/nexspence/internal/repository"
 	"github.com/nexspence-oss/nexspence/internal/service"
@@ -25,6 +29,7 @@ type BlobStoreHandler struct {
 	gcSvc     *service.BlobGCService
 	blobStore storage.BlobStore
 	registry  *storage.Registry
+	cloudAuth func() cloudauth.Policy
 }
 
 // NewBlobStoreHandler constructs a BlobStoreHandler backed by the given blob store repository.
@@ -47,6 +52,15 @@ func (h *BlobStoreHandler) WithBlobStore(bs storage.BlobStore) *BlobStoreHandler
 // WithRegistry wires the blob store registry used to resolve per-store backends; returns the handler for chaining.
 func (h *BlobStoreHandler) WithRegistry(r *storage.Registry) *BlobStoreHandler {
 	h.registry = r
+	return h
+}
+
+// WithCloudAuth attaches the source of the outbound cloud-auth policy a gcs
+// store on the server's Application Default Credentials is validated against,
+// and returns h. It is read on every request, so a policy installed after
+// startup applies at once. Without it the process-wide policy is used.
+func (h *BlobStoreHandler) WithCloudAuth(policy func() cloudauth.Policy) *BlobStoreHandler {
+	h.cloudAuth = policy
 	return h
 }
 
@@ -295,6 +309,9 @@ func (h *BlobStoreHandler) Create(c *gin.Context) {
 		delete(bs.Config, k+"_set")
 	}
 	delete(bs.Config, domain.SecretKeySetKey)
+	if bs.Type == "gcs" {
+		publishGCSAudit(c, bs.Name, bs.Config)
+	}
 
 	if bs.Name == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "name is required"})
@@ -310,6 +327,12 @@ func (h *BlobStoreHandler) Create(c *gin.Context) {
 	if bs.Type == "azure" {
 		if msg := validateAzureConfig(bs.Config); msg != "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+			return
+		}
+	}
+	if bs.Type == "gcs" {
+		if err := storage.ValidateGCSConfig(bs.Config, h.cloudAuthPolicy(), storage.GCSValidateOptions{}); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 	}
@@ -351,6 +374,18 @@ func (h *BlobStoreHandler) Update(c *gin.Context) {
 	}
 	updates.Name = name
 	updates.Type = existing.Type
+	sentConfig := updates.Config
+	if updates.Type == "gcs" {
+		publishGCSAudit(c, name, mergeBlobStoreConfig(existing.Config, sentConfig))
+	}
+	if updates.Type == "gcs" && sentConfig != nil {
+		// Before the merge, which would drop a credential that is not a
+		// string and turn the store into an ADC store without a word.
+		if err := storage.ValidateGCSConfig(sentConfig, h.cloudAuthPolicy(), storage.GCSValidateOptions{Shape: true}); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+	}
 	updates.Config = mergeBlobStoreConfig(existing.Config, updates.Config)
 
 	if updates.Type == "group" {
@@ -362,6 +397,17 @@ func (h *BlobStoreHandler) Update(c *gin.Context) {
 	if updates.Type == "azure" {
 		if msg := validateAzureConfig(updates.Config); msg != "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+			return
+		}
+	}
+	// A quota-only edit (no config) keeps the stored config as it is, valid
+	// or not. With a config, the merged result is validated; the operator's
+	// ADC policy only when the edit moves the store (C17): its transport
+	// gate refuses a token where the policy no longer allows it anyway.
+	if updates.Type == "gcs" && sentConfig != nil {
+		opts := storage.GCSValidateOptions{SkipPolicy: !gcsTargetChanged(existing.Config, sentConfig, updates.Config)}
+		if err := storage.ValidateGCSConfig(updates.Config, h.cloudAuthPolicy(), opts); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 	}
@@ -398,6 +444,12 @@ func (h *BlobStoreHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": msg})
 		return
 	}
+	// The ID is only known from the row: read it before it is gone, so the
+	// registry can drop the store's cached instance afterwards.
+	var id string
+	if existing, err := h.repo.Get(ctx, name); err == nil && existing != nil {
+		id = existing.ID
+	}
 	if err := h.repo.Delete(ctx, name); err != nil {
 		if errors.Is(err, repository.ErrInUse) {
 			c.JSON(http.StatusConflict, gin.H{"error": blobStoreInUseMessage(name, err)})
@@ -405,6 +457,9 @@ func (h *BlobStoreHandler) Delete(c *gin.Context) {
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	if h.registry != nil && id != "" {
+		h.registry.Invalidate(id)
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -664,6 +719,15 @@ func (h *BlobStoreHandler) TestConnection(c *gin.Context) {
 			return
 		}
 	}
+	if req.Type == "gcs" {
+		publishGCSAudit(c, "", req.Config)
+		// Before anything is built: a refused config contacts nothing it
+		// names, and the message (for the admin) names the key at fault.
+		if err := storage.ValidateGCSConfig(req.Config, h.cloudAuthPolicy(), storage.GCSValidateOptions{}); err != nil {
+			c.JSON(http.StatusOK, gin.H{"ok": false, "error": err.Error()})
+			return
+		}
+	}
 
 	// Exists() on a local store is a read of a directory that may already
 	// exist on a read-only volume; a write probe is what the operator needs.
@@ -681,14 +745,18 @@ func (h *BlobStoreHandler) TestConnection(c *gin.Context) {
 
 	bs, err := storage.NewFromConfig(ctx, req.Type, req.Config)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"ok": false, "error": err.Error()})
+		c.JSON(http.StatusOK, gin.H{"ok": false, "error": testConnectionError(req.Type, req.Config, err)})
 		return
+	}
+	// A store built for one test is not cached anywhere: release it.
+	if closer, ok := bs.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
 	}
 
 	// Probe the store: HeadObject on a sentinel key is a cheap connectivity check.
 	_, probeErr := bs.Exists(ctx, "__health__")
 	if probeErr != nil {
-		c.JSON(http.StatusOK, gin.H{"ok": false, "error": probeErr.Error()})
+		c.JSON(http.StatusOK, gin.H{"ok": false, "error": testConnectionError(req.Type, req.Config, probeErr)})
 		return
 	}
 
@@ -760,4 +828,103 @@ func localConfigPath(cfg map[string]any) string {
 		return storage.DefaultLocalBasePath
 	}
 	return path
+}
+
+// cloudAuthPolicy returns the outbound cloud-auth policy in force: the one
+// wired with WithCloudAuth, else the process-wide one.
+func (h *BlobStoreHandler) cloudAuthPolicy() cloudauth.Policy {
+	if h.cloudAuth != nil {
+		return h.cloudAuth()
+	}
+	return cloudauth.Current()
+}
+
+// gcsTargetSettings are the gcs settings an edit is said to change (spec 50,
+// C17): where the store points and which identity it uses.
+var gcsTargetSettings = []string{"bucket", "endpoint", "anonymous"}
+
+// gcsTargetChanged reports whether an edit of a gcs store changes a value
+// the operator's ADC policy cares about, against the stored row. A setting
+// left out and its zero value are the same; a credential is changed by
+// sending a different one or by sending "" (back to ADC), and is unchanged
+// when omitted — the merge keeps the stored one.
+func gcsTargetChanged(stored, sent, merged map[string]any) bool {
+	for _, k := range gcsTargetSettings {
+		if !gcsSameSetting(stored[k], merged[k]) {
+			return true
+		}
+	}
+	if v, ok := sent["credentials_json"]; ok {
+		s, _ := v.(string)
+		if s == "" || !gcsSameSetting(stored["credentials_json"], v) {
+			return true
+		}
+	}
+	return false
+}
+
+func gcsSameSetting(a, b any) bool {
+	zero := func(v any) any {
+		switch x := v.(type) {
+		case nil:
+			return nil
+		case string:
+			if x == "" {
+				return nil
+			}
+		case bool:
+			if !x {
+				return nil
+			}
+		}
+		return v
+	}
+	return reflect.DeepEqual(zero(a), zero(b))
+}
+
+// testConnectionError is the message a failed connection test answers with.
+// For gcs it is the fixed text of the failure's class, with a hint when an
+// ADC store ran out of time. When access is denied to a store with its own
+// service account key, it names that account (read from the key the admin
+// just sent), which IAM has to be granted to — never anything Google's
+// answer said.
+func testConnectionError(typ string, cfg map[string]any, err error) string {
+	msg := err.Error()
+	var gerr *storage.GCSError
+	if typ != "gcs" || !errors.As(err, &gerr) {
+		return msg
+	}
+	if gerr.Kind() != "access_denied" {
+		// Out of time with the server's ADC: the SDK reports only the
+		// expired context, and the likely cause is a token that never
+		// arrived (spec 50, C20), so the message says so.
+		if storage.GCSMode(cfg) == storage.GCSModeADC && errors.Is(err, context.DeadlineExceeded) {
+			return msg + ": no answer within the time limit; the credentials (the server's Application Default Credentials) may be unavailable"
+		}
+		return msg
+	}
+	creds, _ := cfg["credentials_json"].(string)
+	var key struct {
+		ClientEmail string `json:"client_email"`
+	}
+	if creds == "" || json.Unmarshal([]byte(creds), &key) != nil || key.ClientEmail == "" {
+		return msg
+	}
+	return msg + " for service account " + key.ClientEmail
+}
+
+// publishGCSAudit hands the audit middleware what a gcs store's event records
+// (spec 50, R28): its name when there is one, its credential mode and its
+// endpoint's host. It runs before validation, so a refused request carries
+// it too. Neither the credential nor the endpoint itself is recorded: the
+// endpoint can carry userinfo, a path or a query.
+func publishGCSAudit(c *gin.Context, name string, cfg map[string]any) {
+	data := map[string]any{
+		"mode":          storage.GCSMode(cfg),
+		"endpoint_host": storage.GCSEndpointHost(cfg),
+	}
+	if name != "" {
+		data["blobstore"] = name
+	}
+	c.Set("audit_blobstore", data)
 }

@@ -210,13 +210,14 @@ type DatabaseConfig struct {
 	MinConnsSet bool `mapstructure:"-"`
 }
 
-// StorageConfig selects the default blob store backend and its local/S3/Azure settings.
+// StorageConfig selects the default blob store backend and its local/S3/Azure/GCS settings.
 type StorageConfig struct {
-	// Default blob store type: "local", "s3" or "azure"
+	// Default blob store type: "local", "s3", "azure" or "gcs"
 	DefaultType string      `mapstructure:"default_type"`
 	Local       LocalConfig `mapstructure:"local"`
 	S3          S3Config    `mapstructure:"s3"`
 	Azure       AzureConfig `mapstructure:"azure"`
+	GCS         GCSConfig   `mapstructure:"gcs"`
 }
 
 // LocalConfig holds the base path for the local filesystem blob store.
@@ -251,6 +252,22 @@ type AzureConfig struct {
 	// SkipTLSVerify mirrors the S3 option of the same name for an
 	// endpoint behind a private CA. Off by default.
 	SkipTLSVerify bool `mapstructure:"skip_tls_verify"`
+}
+
+// GCSConfig holds the Google Cloud Storage backend's settings. With neither
+// CredentialsJSON nor Anonymous the store uses the server's Application
+// Default Credentials, which outbound.cloud_auth.gcp governs: the provider
+// must be enabled and the endpoint's host listed in its allowed_hosts.
+type GCSConfig struct {
+	// Bucket must already exist.
+	Bucket string `mapstructure:"bucket"`
+	// Endpoint is scheme://host[:port]; empty means
+	// https://storage.googleapis.com.
+	Endpoint string `mapstructure:"endpoint"`
+	// CredentialsJSON is a service account key (type service_account).
+	CredentialsJSON string `mapstructure:"credentials_json"`
+	// Anonymous sends no credentials: emulators only, with an Endpoint.
+	Anonymous bool `mapstructure:"anonymous"`
 }
 
 // AuthConfig holds JWT, bcrypt, anonymous-access, and token-expiry settings.
@@ -416,12 +433,16 @@ func (a AuthConfig) EncryptionKeyBytes() []byte {
 // of an enum, so a typo ("S3", "azue") used to fall through to the local
 // backend and every push landed on a container filesystem nobody was watching —
 // with the configured bucket or container sitting there empty.
+//
+// storage.gcs.* is not checked here: whether the server's Application Default
+// Credentials may reach the endpoint depends on outbound.cloud_auth.gcp, so
+// that check runs at startup (cmd/server) once the policy is installed.
 func ValidateStorage(s StorageConfig) error {
 	switch s.DefaultType {
-	case "", "local", "s3", "azure":
+	case "", "local", "s3", "azure", "gcs":
 		return nil
 	default:
-		return fmt.Errorf("storage.default_type must be \"local\", \"s3\" or \"azure\", got %q", s.DefaultType)
+		return fmt.Errorf("storage.default_type must be \"local\", \"s3\", \"azure\" or \"gcs\", got %q", s.DefaultType)
 	}
 }
 
@@ -746,6 +767,10 @@ func Load(path string) (*Config, error) {
 	v.SetDefault("storage.azure.sas_token", "")
 	v.SetDefault("storage.azure.endpoint", "")
 	v.SetDefault("storage.azure.skip_tls_verify", false)
+	v.SetDefault("storage.gcs.bucket", "")
+	v.SetDefault("storage.gcs.endpoint", "")
+	v.SetDefault("storage.gcs.credentials_json", "")
+	v.SetDefault("storage.gcs.anonymous", false)
 	// Per instance: replicas multiply it, and PostgreSQL's default
 	// max_connections is 100.
 	v.SetDefault("database.max_conns", 20)

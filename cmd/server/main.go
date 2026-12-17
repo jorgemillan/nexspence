@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -66,12 +67,16 @@ func cmdServe() *cobra.Command {
 			log.Info("starting nexspence", "version", Version, "addr", cfg.HTTP.Addr)
 			repoproxy.SetLogger(log)
 			cloudauth.SetLogger(log)
+			storage.SetLogger(log)
 			warnUnknownKeys(cfg, log)
 
 			if err := configureUpstreamProxy(cfg, log); err != nil {
 				return err
 			}
 			if err := checkStartupSecurity(cfg, log); err != nil {
+				return err
+			}
+			if err := probeDefaultGCSStore(cmd.Context(), cfg); err != nil {
 				return err
 			}
 
@@ -134,6 +139,10 @@ func cmdServe() *cobra.Command {
 				if cfg.Storage.Azure.SkipTLSVerify {
 					log.Warn("storage.azure.skip_tls_verify is enabled — the Azure endpoint's certificate is NOT verified; use only with a private CA you cannot install into the trust store")
 				}
+			case "gcs":
+				gcs := desiredGCSConfig(cfg.Storage.GCS)
+				log.Info("storage", "type", "gcs", "bucket", cfg.Storage.GCS.Bucket,
+					"endpoint_host", storage.GCSEndpointHost(gcs), "mode", storage.GCSMode(gcs))
 			default:
 				log.Info("storage", "type", "local", "path", cfg.Storage.Local.BasePath)
 			}
@@ -202,6 +211,10 @@ func cmdServe() *cobra.Command {
 
 			if err := syncAzureBlobStores(cmd.Context(), pool, cfg, log); err != nil {
 				return fmt.Errorf("azure blob store sync failed: %w", err)
+			}
+
+			if err := syncGCSBlobStores(cmd.Context(), pool, cfg, log); err != nil {
+				return fmt.Errorf("gcs blob store sync failed: %w", err)
 			}
 
 			// Seed Prometheus gauges from DB on startup.
@@ -380,7 +393,7 @@ func syncBlobStorePaths(ctx context.Context, pool *pgxpool.Pool, cfg *config.Con
 // ("default", "docker"). "default" is the fallback store resolveBlobStoreRef
 // uses for every repository without an explicit blobStoreId; "docker" is the
 // store docker repositories may be assigned. Both are reconciled to s3 or
-// azure when storage.default_type is set to that backend, so no local store
+// azure (or gcs) when storage.default_type is set to that backend, so no local store
 // silently captures writes.
 var seedBlobStores = []string{"default", "docker"}
 
@@ -606,6 +619,156 @@ func reconcileAzureBlobStoresWithReferences(ctx context.Context, blobRepo reposi
 		}
 	}
 	return nil
+}
+
+// probeDefaultGCSStore opens the default gcs store once before anything else
+// starts, so a bucket that does not exist, cannot be reached or refuses the
+// credentials stops serve with an error — exit status 1, no stack trace —
+// instead of the router's panic. The error is the store's fixed text for the
+// failure class (bucket, access, credentials, endpoint), never a secret. The
+// router opens its own instance afterwards; this one is closed.
+func probeDefaultGCSStore(ctx context.Context, cfg *config.Config) error {
+	if cfg.Storage.DefaultType != "gcs" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	bs, err := storage.NewBlobStoreFromConfig(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("storage.default_type=gcs: the default blob store cannot be used: %w", err)
+	}
+	if c, ok := bs.(io.Closer); ok {
+		_ = c.Close()
+	}
+	return nil
+}
+
+// desiredGCSConfig maps the config-file GCS settings onto a gcs store's
+// config. Empty settings are left out, the way the API stores a gcs store
+// (no empty endpoint or credential, no anonymous=false), so a reconciled seed
+// reads back equal and is not rewritten on every start.
+func desiredGCSConfig(gcs config.GCSConfig) map[string]any {
+	cfg := map[string]any{"bucket": gcs.Bucket}
+	if gcs.Endpoint != "" {
+		cfg["endpoint"] = gcs.Endpoint
+	}
+	if gcs.CredentialsJSON != "" {
+		cfg["credentials_json"] = gcs.CredentialsJSON
+	}
+	if gcs.Anonymous {
+		cfg["anonymous"] = true
+	}
+	return cfg
+}
+
+// syncGCSBlobStores reconciles the configured GCS settings into the seed blob
+// stores when storage.default_type=gcs, with the Azure guard: a seed already
+// in use never changes target.
+func syncGCSBlobStores(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, log logger.Logger) error {
+	if cfg.Storage.DefaultType != "gcs" {
+		return nil
+	}
+	basePath := cfg.Storage.Local.BasePath
+	if basePath == "" {
+		basePath = "./data/blobs"
+	}
+	return reconcileGCSBlobStoresWithReferences(ctx, postgres.NewBlobStoreRepo(pool), azureBlobStoreReferences{
+		repositories: postgres.NewRepositoryRepo(pool),
+		assets:       postgres.NewAssetRepo(pool),
+	}, basePath, cfg.Storage.GCS, nil, log)
+}
+
+// reconcileGCSBlobStoresWithReferences is the gcs twin of
+// reconcileAzureBlobStoresWithReferences: it converts only untouched, unused
+// seed stores, or rotates the credential of a gcs seed whose bucket is
+// unchanged. Any other target change is refused before anything is written;
+// moving blobs belongs to BlobStoreMigrationService.
+func reconcileGCSBlobStoresWithReferences(ctx context.Context, blobRepo repository.BlobStoreRepo, refs azureBlobStoreReferences, localBasePath string, gcs config.GCSConfig, reg *storage.Registry, log logger.Logger) error {
+	desired := desiredGCSConfig(gcs)
+	stores, err := blobRepo.List(ctx)
+	if err != nil {
+		return fmt.Errorf("list blob stores: %w", err)
+	}
+	groupMembers := referencedBlobStoreIDs(stores)
+
+	type pendingChange struct {
+		store              *domain.BlobStore
+		credentialRotation bool
+	}
+	var creates []*domain.BlobStore
+	var updates []pendingChange
+	var rejected []string
+
+	for _, name := range seedBlobStores {
+		bs, err := blobRepo.Get(ctx, name)
+		if err != nil && !errors.Is(err, repository.ErrNotFound) {
+			return err
+		}
+		if bs == nil {
+			creates = append(creates, &domain.BlobStore{Name: name, Type: "gcs", Config: cloneConfig(desired)})
+			continue
+		}
+		if bs.Type == "gcs" && reflect.DeepEqual(bs.Config, desired) {
+			continue
+		}
+		if bs.Type == "gcs" && gcsConfigOnlyCredentialsDiffer(bs.Config, desired) {
+			candidate := cloneBlobStore(bs)
+			candidate.Config = cloneConfig(desired)
+			updates = append(updates, pendingChange{store: candidate, credentialRotation: true})
+			continue
+		}
+		if isUntouchedAzureSeedStore(bs, name, localBasePath) {
+			used, usageErr := refs.inUse(ctx, bs)
+			if usageErr != nil {
+				return usageErr
+			}
+			if used || groupMembers[bs.ID] {
+				rejected = append(rejected, fmt.Sprintf("%q is already used or referenced", name))
+				continue
+			}
+			candidate := cloneBlobStore(bs)
+			candidate.Type = "gcs"
+			candidate.Config = cloneConfig(desired)
+			updates = append(updates, pendingChange{store: candidate})
+			continue
+		}
+		rejected = append(rejected, fmt.Sprintf("%q has an individual configuration or a different storage target", name))
+	}
+	if len(rejected) > 0 {
+		return fmt.Errorf("refusing automatic GCS blob-store target change for %s; create a new store and use the blob-store migration endpoint for repositories that need to move", strings.Join(rejected, ", "))
+	}
+
+	for _, bs := range creates {
+		if createErr := blobRepo.Create(ctx, bs); createErr != nil {
+			return createErr
+		}
+		log.Info("gcs blob store created", "name", bs.Name, "bucket", gcs.Bucket)
+	}
+	for _, change := range updates {
+		if updateErr := blobRepo.Update(ctx, change.store); updateErr != nil {
+			return updateErr
+		}
+		if reg != nil && change.store.ID != "" {
+			reg.Invalidate(change.store.ID)
+		}
+		if change.credentialRotation {
+			log.Info("gcs blob store credentials rotated", "name", change.store.Name, "bucket", gcs.Bucket)
+		} else {
+			log.Info("gcs blob store reconciled", "name", change.store.Name, "bucket", gcs.Bucket)
+		}
+	}
+	return nil
+}
+
+// gcsConfigOnlyCredentialsDiffer reports whether cur and desired address the
+// same bucket (same physical identity) and differ in nothing but the
+// credential: a key rotation, or a switch between a key and the server's ADC.
+func gcsConfigOnlyCredentialsDiffer(cur, desired map[string]any) bool {
+	curID := storage.PhysicalStoreIdentity(storage.BlobStoreDescriptor{Type: "gcs", Config: cur})
+	if curID == "" || curID != storage.PhysicalStoreIdentity(storage.BlobStoreDescriptor{Type: "gcs", Config: desired}) {
+		return false
+	}
+	return configBool(cur, "anonymous") == configBool(desired, "anonymous")
 }
 
 func cloneConfig(src map[string]any) map[string]any {

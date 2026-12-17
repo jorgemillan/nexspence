@@ -8,7 +8,7 @@ import (
 )
 
 // NewBlobStoreFromConfig creates the appropriate BlobStore implementation
-// based on the config's storage.default_type ("local", "s3" or "azure").
+// based on the config's storage.default_type ("local", "s3", "azure" or "gcs").
 func NewBlobStoreFromConfig(ctx context.Context, cfg *nexspencecfg.Config) (BlobStore, error) {
 	switch cfg.Storage.DefaultType {
 	case "s3":
@@ -39,6 +39,21 @@ func NewBlobStoreFromConfig(ctx context.Context, cfg *nexspencecfg.Config) (Blob
 			Endpoint:         azcfg.Endpoint,
 			SkipTLSVerify:    azcfg.SkipTLSVerify,
 		})
+	case "gcs":
+		gcscfg := cfg.Storage.GCS
+		if gcscfg.Bucket == "" {
+			return nil, fmt.Errorf("storage.gcs.bucket is required when default_type=gcs")
+		}
+		gs, err := NewGCSBlobStore(ctx, GCSOptions{
+			Bucket:          gcscfg.Bucket,
+			Endpoint:        gcscfg.Endpoint,
+			CredentialsJSON: gcscfg.CredentialsJSON,
+			Anonymous:       gcscfg.Anonymous,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return gs, nil
 	default: // "local" or empty
 		basePath := cfg.Storage.Local.BasePath
 		if basePath == "" {
