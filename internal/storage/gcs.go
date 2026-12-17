@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	gcs "cloud.google.com/go/storage"
@@ -36,6 +37,7 @@ type GCSBlobStore struct {
 	// store's uploads behave the same for its whole life.
 	chunkSize          int
 	chunkRetryDeadline time.Duration
+	maxAttempts        int
 }
 
 var (
@@ -169,6 +171,7 @@ func NewGCSBlobStore(ctx context.Context, opts GCSOptions) (*GCSBlobStore, error
 		bucketName:         opts.Bucket,
 		chunkSize:          gcsChunkSize,
 		chunkRetryDeadline: gcsChunkRetryDeadline,
+		maxAttempts:        gcsMaxAttempts,
 	}
 	if err := s.probe(ctx); err != nil {
 		_ = s.Close()
@@ -222,7 +225,11 @@ func (s *GCSBlobStore) Put(ctx context.Context, key string, r io.Reader, declare
 func (s *GCSBlobStore) upload(ctx context.Context, obj *gcs.ObjectHandle, r io.Reader, op string) error {
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	w := obj.NewWriter(wctx)
+	// The client's attempt limit does not reach uploads: the SDK hands them
+	// only a backoff and a retry predicate, so a persistent 429 or 5xx on a
+	// single-request upload (or on starting a resumable one) would be
+	// retried until ctx ends. The predicate carries the limit instead.
+	w := obj.Retryer(gcs.WithErrorFunc(gcsAttemptLimit(s.maxAttempts))).NewWriter(wctx)
 	w.ChunkSize = s.chunkSize
 	w.ChunkRetryDeadline = s.chunkRetryDeadline
 	if _, err := io.Copy(w, r); err != nil {
@@ -234,6 +241,28 @@ func (s *GCSBlobStore) upload(ctx context.Context, obj *gcs.ObjectHandle, r io.R
 		return classifyGCSError(op, err)
 	}
 	return nil
+}
+
+// gcsAttemptLimit returns a retry predicate for one upload that retries what
+// storage.ShouldRetry deems transient, up to maxAttempts attempts of the same
+// request. The SDK consults it after every response of the upload, a success
+// included (google.golang.org/api internal/gensupport: send.go sendAndRetry,
+// resumable.go uploadChunkWithRetries); a success resets the count, so each
+// request — the single upload, the start of a resumable one, each chunk —
+// gets its own attempts.
+func gcsAttemptLimit(maxAttempts int) func(error) bool {
+	var mu sync.Mutex
+	failures := 0
+	return func(err error) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if !gcs.ShouldRetry(err) {
+			failures = 0
+			return false
+		}
+		failures++
+		return failures < maxAttempts
+	}
 }
 
 // Get returns the stored bytes of key exactly: an object stored with

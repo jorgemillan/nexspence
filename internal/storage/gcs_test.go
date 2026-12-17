@@ -620,25 +620,108 @@ func TestGCS_Retry_503Always_Bounded(t *testing.T) {
 	require.Error(t, err)
 	assert.Len(t, d.seen(), 1+3, "the probe, then at most the attempt limit")
 
-	// A resumable upload's chunks are retried by the SDK on their own,
-	// bounded by ChunkRetryDeadline rather than the attempt limit.
-	var chunkFails atomic.Int64
+	// Writes: the SDK applies no attempt limit to uploads, so a persistent
+	// 429/503 on a single-request write would retry until the context ends.
+	// The bounded context only keeps a regression from hanging the suite.
+	for _, code := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		for _, tc := range []struct {
+			name string
+			size int
+			// match picks the request that keeps failing.
+			match func(*http.Request) bool
+		}{
+			{"multipart", 1024, func(r *http.Request) bool {
+				return r.URL.Query().Get("uploadType") == "multipart"
+			}},
+			{"resumable start", 600 * 1024, func(r *http.Request) bool {
+				return r.URL.Query().Get("uploadType") == "resumable" && r.URL.Query().Get("upload_id") == ""
+			}},
+			{"resumable chunk", 600 * 1024, func(r *http.Request) bool {
+				return r.URL.Query().Get("upload_id") != ""
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s %d", tc.name, code), func(t *testing.T) {
+				var hits atomic.Int64
+				d.fail = func(r *http.Request) int {
+					if tc.match(r) {
+						hits.Add(1)
+						return code
+					}
+					return 0
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				key := fmt.Sprintf("bounded-%d-%d", code, tc.size)
+				err := s.Put(ctx, key, bytes.NewReader(make([]byte, tc.size)), int64(tc.size))
+				require.Error(t, err)
+				assert.NoError(t, ctx.Err(), "the write gave up on its own, not on the context")
+				assert.Equal(t, int64(3), hits.Load(), "exactly the attempt limit")
+				var ge *GCSError
+				require.True(t, errors.As(err, &ge))
+				assert.NotContains(t, err.Error(), "upload_id")
+				_, ok := d.has("t50-blobs", s.objectKey(key))
+				assert.False(t, ok)
+			})
+		}
+	}
+
+	// The limit counts the attempts of each request: a resumable upload whose
+	// every chunk fails twice before going through still succeeds.
+	var perChunk sync.Map
 	d.fail = func(r *http.Request) int {
-		if r.URL.Query().Get("upload_id") != "" {
-			chunkFails.Add(1)
+		id := r.URL.Query().Get("upload_id")
+		if id == "" {
+			return 0
+		}
+		k := id + "|" + r.Header.Get("Content-Range")
+		v, _ := perChunk.LoadOrStore(k, new(atomic.Int64))
+		if v.(*atomic.Int64).Add(1) <= 2 {
 			return http.StatusServiceUnavailable
 		}
 		return 0
 	}
-	err = s.Put(context.Background(), "bigkey", bytes.NewReader(make([]byte, 600*1024)), 600*1024)
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 600*1024/16)
+	require.NoError(t, s.Put(context.Background(), "flaky-chunks", bytes.NewReader(payload), int64(len(payload))))
+	data, ok := d.has("t50-blobs", "fl/ak/flaky-chunks")
+	require.True(t, ok)
+	assert.Equal(t, sha256.Sum256(payload), sha256.Sum256(data))
+	assert.Less(t, time.Since(start), 30*time.Second)
+}
+
+// Copies and composes (the append path) are bounded by the attempt limit too.
+func TestGCS_Retry_ComposeAndCopy_Bounded(t *testing.T) {
+	fastRetries(t, 3)
+	d := newGCSDouble()
+	s := anonDouble(t, d)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, s.Put(ctx, "seedkey1", strings.NewReader("seed"), 4))
+	var hits atomic.Int64
+	d.fail = func(r *http.Request) int {
+		if strings.Contains(r.URL.Path, "/rewriteTo/") {
+			hits.Add(1)
+			return http.StatusServiceUnavailable
+		}
+		return 0
+	}
+	_, err := s.AppendBlob(ctx, "seedkey1", strings.NewReader("+x"))
 	require.Error(t, err)
-	assert.Less(t, time.Since(start), 10*time.Second)
-	assert.Positive(t, chunkFails.Load())
-	var ge *GCSError
-	require.True(t, errors.As(err, &ge))
-	assert.NotContains(t, err.Error(), "upload_id")
-	_, ok := d.has("t50-blobs", "bi/gk/bigkey")
-	assert.False(t, ok)
+	assert.Equal(t, int64(3), hits.Load(), "seed copy")
+
+	d.fail = nil
+	_, err = s.AppendBlob(ctx, "seedkey1", strings.NewReader("+x"))
+	require.NoError(t, err)
+	hits.Store(0)
+	d.fail = func(r *http.Request) int {
+		if strings.HasSuffix(r.URL.Path, "/compose") {
+			hits.Add(1)
+			return http.StatusTooManyRequests
+		}
+		return 0
+	}
+	require.Error(t, s.FinalizeAppend(ctx, "seedkey1"))
+	assert.Equal(t, int64(3), hits.Load(), "compose")
+	assert.NoError(t, ctx.Err())
 }
 
 func TestGCS_Retry_403_404_NoRetry(t *testing.T) {
