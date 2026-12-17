@@ -337,7 +337,7 @@ type ContentSelector struct {
 type BlobStore struct {
 	ID         string         `json:"id"`
 	Name       string         `json:"name"`
-	Type       string         `json:"type"` // "local" | "s3" | "group"
+	Type       string         `json:"type"` // "local" | "s3" | "azure" | "gcs" | "group"
 	Config     map[string]any `json:"config,omitempty"`
 	QuotaBytes *int64         `json:"quotaBytes,omitempty"`
 	UsedBytes  int64          `json:"usedBytes"`

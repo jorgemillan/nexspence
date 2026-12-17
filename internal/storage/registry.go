@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 	"sync"
@@ -21,14 +22,16 @@ type MemberInfo struct {
 // BlobStoreDescriptor carries the minimal DB data needed to instantiate a physical BlobStore.
 type BlobStoreDescriptor struct {
 	ID     string
-	Type   string // "local" | "s3" | "group" | "azure"
+	Type   string // "local" | "s3" | "group" | "azure" | "gcs"
 	Config map[string]any
 }
 
 // PhysicalStoreIdentity returns a stable identifier for the physical object
 // namespace addressed by desc. Credentials and the logical database ID are
 // deliberately excluded: two logical Azure stores can share one container,
-// and GC must treat a blob referenced by either store as live.
+// and GC must treat a blob referenced by either store as live. The same goes
+// for gcs buckets, which every Google endpoint serves from one global
+// namespace.
 func PhysicalStoreIdentity(desc BlobStoreDescriptor) string {
 	switch desc.Type {
 	case "azure":
@@ -52,7 +55,19 @@ func PhysicalStoreIdentity(desc BlobStoreDescriptor) string {
 		u.ForceQuery = false
 		return "azure|" + u.String()
 	case "s3":
+		// An s3 store on the GCS interoperability endpoint addresses the
+		// same bucket namespace a gcs store does: one identity, so neither
+		// GC collects what the other references (spec 50, C11).
+		if isGCSInteropEndpoint(strVal(desc.Config, "endpoint")) {
+			return gcsIdentity(gcsGoogleIdentity, strVal(desc.Config, "bucket"))
+		}
 		return "s3|" + strings.ToLower(strings.TrimRight(strVal(desc.Config, "endpoint"), "/")) + "|" + strVal(desc.Config, "region") + "|" + strVal(desc.Config, "bucket")
+	case "gcs":
+		id := gcsEndpointIdentity(strVal(desc.Config, "endpoint"))
+		if id == "" {
+			return "" // An unparseable endpoint has no known physical namespace.
+		}
+		return gcsIdentity(id, strVal(desc.Config, "bucket"))
 	case "local", "":
 		path := strVal(desc.Config, "path")
 		if path == "" {
@@ -127,6 +142,9 @@ func (r *Registry) Get(ctx context.Context, desc BlobStoreDescriptor) (BlobStore
 	// Double-check after acquiring write lock.
 	if existing, ok := r.instances[desc.ID]; ok {
 		r.mu.Unlock()
+		// Another caller built the same store first; this instance was
+		// never handed out, so nothing is using it.
+		closeRetired(bs)
 		return existing, nil
 	}
 	r.instances[desc.ID] = bs
@@ -135,11 +153,27 @@ func (r *Registry) Get(ctx context.Context, desc BlobStoreDescriptor) (BlobStore
 }
 
 // Invalidate removes a cached instance so the next Get recreates it.
-// Call after updating a blob store's config.
+// Call after updating a blob store's config, or deleting the store.
+//
+// A retired instance that is an io.Closer (gcs) is closed. Closing only
+// releases idle connections: callers that already hold the instance — a GC
+// pass, a migration, a long Get, an append session — finish with it.
 func (r *Registry) Invalidate(id string) {
 	r.mu.Lock()
+	bs, ok := r.instances[id]
 	delete(r.instances, id)
 	r.mu.Unlock()
+	if ok {
+		closeRetired(bs)
+	}
+}
+
+// closeRetired closes a store the registry no longer hands out, when the
+// store has anything to close.
+func closeRetired(bs BlobStore) {
+	if c, ok := bs.(io.Closer); ok {
+		_ = c.Close()
+	}
 }
 
 // hasCapacity reports whether m can still take a write. A member with no quota
@@ -227,6 +261,8 @@ func newFromDescriptor(ctx context.Context, desc BlobStoreDescriptor) (BlobStore
 			return nil, fmt.Errorf("azure blob store: container is required")
 		}
 		return NewAzureBlobStore(ctx, opts)
+	case "gcs":
+		return newGCSFromDescriptor(ctx, desc.Config)
 	case "local", "":
 		path := strVal(desc.Config, "path")
 		if path == "" {

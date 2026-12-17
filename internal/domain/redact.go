@@ -44,8 +44,9 @@ func FormatConfigSecretKeys() []string {
 // "<key>_set" marker; an update that omits one keeps the stored value (see
 // handlers.mergeBlobStoreConfig). Azure adds three beyond the S3 secret_key:
 // an account key, a connection string (which embeds one), and a SAS token
-// that is itself a bearer credential.
-var blobStoreSecretKeys = []string{SecretKeyKey, "account_key", "connection_string", "sas_token"}
+// that is itself a bearer credential. Google Cloud Storage adds the service
+// account key JSON, which holds a private key.
+var blobStoreSecretKeys = []string{SecretKeyKey, "account_key", "connection_string", "sas_token", "credentials_json"}
 
 // BlobStoreSecretKeys returns the blob store config keys treated as secrets.
 func BlobStoreSecretKeys() []string {
