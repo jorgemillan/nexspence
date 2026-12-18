@@ -164,7 +164,7 @@ uses OSV.dev and works with nothing installed.
 | `http.cors_origins` | `[]` | Origins allowed to read API responses from a browser. Empty sends no CORS header — correct when the bundled UI shares this origin. `["*"]` lets any site read responses; opt in only for a public instance. |
 | `terraform.signing_key` | `""` | Path to an armored OpenPGP private key that signs the checksum document of a hosted Terraform provider version. The Terraform client installs a provider only when it can verify that signature against the key the registry publishes, so without this setting a hosted provider cannot be installed through the registry protocol. A path that names a file that cannot be read or parsed stops the instance from starting. Generate it with `gpg --quick-generate-key` and export it with `gpg --armor --export-secret-keys`; see [the Terraform guide](guides/terraform.md). |
 | `database.dsn` | `postgres://nexspence:nexspence@localhost:5437/nexspence` | PostgreSQL connection string |
-| `storage.default_type` | `local` | `local`, `s3` or `azure`. Anything else is refused at startup — a typo used to fall back to `local` while the configured bucket or container stayed empty. Switching this on an installation that already holds blobs needs a migration — see [Switching an existing installation to Azure](#switching-an-existing-installation-to-azure). |
+| `storage.default_type` | `local` | `local`, `s3`, `azure` or `gcs`. Anything else is refused at startup — a typo used to fall back to `local` while the configured bucket or container stayed empty. Switching this on an installation that already holds blobs needs a migration — see [Switching an existing installation to Azure](#switching-an-existing-installation-to-azure). |
 | `storage.local.base_path` | `./data/blobs` | Filesystem path for the default local blob store. Additional local stores created in the UI must live under this directory — on Kubernetes it is the blob PVC (`storage.local.mountPath`); a path outside it lands on the read-only container root. |
 | `storage.s3.bucket` | — | S3 bucket name (required when type=s3) |
 | `storage.s3.endpoint` | — | S3 endpoint URL (e.g. `http://minio:9000`) |
@@ -177,6 +177,10 @@ uses OSV.dev and works with nothing installed.
 | `storage.azure.sas_token` | — | Pre-generated SAS; disables presigning |
 | `storage.azure.endpoint` | — | Optional custom endpoint (Azurite). Empty uses `https://<account>.blob.core.windows.net` |
 | `storage.azure.skip_tls_verify` | `false` | Same meaning as the S3 option, for an emulator / private CA |
+| `storage.gcs.bucket` | — | Google Cloud Storage bucket (required when type=gcs); must already exist |
+| `storage.gcs.endpoint` | `""` | `scheme://host[:port]`; empty uses `https://storage.googleapis.com`. With a service account key only `*.googleapis.com` hosts are accepted; any other endpoint (an emulator) needs `anonymous` |
+| `storage.gcs.credentials_json` | `""` | Service account key (JSON, `type: service_account`). Empty uses the server's Application Default Credentials, which need `outbound.cloud_auth.gcp.enabled` and the endpoint's host in `outbound.cloud_auth.gcp.allowed_hosts` — see [gcp-workload-identity.md](gcp-workload-identity.md#blob-storage-gcs). Env: `NEXSPENCE_STORAGE_GCS_CREDENTIALS_JSON` |
+| `storage.gcs.anonymous` | `false` | Send no credentials at all: emulators only, with an `endpoint` |
 | `auth.jwt_secret` | — | JWT signing key. **From source / native install: set this (min 32 chars) before production.** The Docker image and Helm chart auto-generate a unique secret when it is unset. |
 | `auth.encryption_key` | — | Optional base64 32-byte key for replication credentials (decouples them from `jwt_secret`; existing rows are re-encrypted automatically at startup). Generate: `openssl rand -base64 32` |
 | `auth.jwt_expiry_hours` | `24` | JWT token lifetime |

@@ -6,7 +6,7 @@ Nexspence — open-source universal artifact repository manager (Nexus OSS alter
 
 - Helm 3.x
 - Kubernetes >= 1.26
-- PersistentVolume provisioner (for local blob storage), S3-compatible storage, or Azure Blob Storage
+- PersistentVolume provisioner (for local blob storage), S3-compatible storage, Azure Blob Storage, or Google Cloud Storage
 
 ---
 
@@ -311,6 +311,62 @@ account-level action.
 
 ---
 
+## Google Cloud Storage
+
+Set `storage.type=gcs` and provide an existing bucket. Use this for any
+multi-replica deployment — a single `ReadWriteOnce` PVC does not scale
+horizontally. The store authenticates with one of:
+
+- the pod's Application Default Credentials (GKE Workload Identity): leave the
+  key unset;
+- a service account key (JSON, `type: service_account`), preferably from an
+  existing Secret;
+- nothing at all (`anonymous: true`), only for an emulator with an `endpoint`.
+
+| Helm value | Application key | Default | Meaning |
+| --- | --- | --- | --- |
+| `storage.gcs.bucket` | `storage.gcs.bucket` | `""` | Bucket; it must already exist |
+| `storage.gcs.endpoint` | `storage.gcs.endpoint` | `""` (`https://storage.googleapis.com`) | `scheme://host[:port]`, e.g. an emulator |
+| `storage.gcs.anonymous` | `storage.gcs.anonymous` | `false` | Send no credentials (emulators only; needs `endpoint`) |
+| `storage.gcs.credentialsJson` | `storage.gcs.credentials_json` | unset | Service account key, rendered into the chart's Secret (never the ConfigMap) |
+| `storage.gcs.existingSecret` / `existingSecretKey` | `storage.gcs.credentials_json` | `""` / `credentials.json` | Read the key from an existing Secret instead (`secretKeyRef`) |
+
+```bash
+kubectl create secret generic nexspence-gcs \
+  --from-file=credentials.json=./service-account-key.json \
+  --namespace nexspence
+
+helm install nexspence \
+  deploy/helm/nexspence \
+  --set storage.type=gcs \
+  --set storage.gcs.bucket="nexspence-blobs" \
+  --set storage.gcs.existingSecret="nexspence-gcs" \
+  -f deploy/helm/nexspence/values-examples/nginx.yaml \
+  --namespace nexspence \
+  --create-namespace
+```
+
+A key only ever goes to `storage.googleapis.com` or another `*.googleapis.com`
+host; a custom `endpoint` is only for `anonymous` emulators.
+
+### GKE Workload Identity (recommended for GCS)
+
+Leave the key unset and annotate the ServiceAccount. Application Default
+Credentials are governed by the same switch and host list as Google Cloud
+upstream authentication (above): the server only uses them with
+`config.outbound.cloudAuth.gcp.enabled=true` and the endpoint's host
+(`storage.googleapis.com` by default) in
+`config.outbound.cloudAuth.gcp.allowedHosts`. The default list does not include
+it, and the server refuses to start until it does. Adding it is the operator's
+decision: with it listed, any `nx-admin` can point a `gcs` blob store at any
+bucket the pod's identity reaches, so grant that identity a role on this bucket
+only. Start with
+[the ready-to-render example](values-examples/gcs-workload-identity.yaml) and
+see the [GCP workload identity guide](../../../docs/gcp-workload-identity.md)
+for IAM, egress and the caveats (backups, retention, rollback).
+
+---
+
 ## Docker Subdomain Connector
 
 Serves each Docker repository on its own hostname, so clients can
@@ -403,7 +459,7 @@ helm install nexspence \
   --create-namespace
 ```
 
-For multi-replica deployments, use S3 or Azure storage (see above).
+For multi-replica deployments, use S3, Azure or GCS storage (see above).
 
 ---
 
@@ -417,7 +473,7 @@ workloadKind: StatefulSet
 
 On chart-managed local storage, a StatefulSet gives the pod its own blob volume (`volumeClaimTemplates`, PVC `blobs-<release>-nexspence-0`) and a headless Service. The volume stays with the pod across reschedules, and a rollout never has two pods contending for one `ReadWriteOnce` volume.
 
-Per-pod volumes cannot be shared, so the chart refuses `replicaCount > 1` or `autoscaling.enabled` with that layout. To run several replicas as a StatefulSet, use a shared `storage.local.existingClaim` (`ReadWriteMany`) or S3/Azure storage, together with Redis (see Scaling above).
+Per-pod volumes cannot be shared, so the chart refuses `replicaCount > 1` or `autoscaling.enabled` with that layout. To run several replicas as a StatefulSet, use a shared `storage.local.existingClaim` (`ReadWriteMany`) or S3/Azure/GCS storage, together with Redis (see Scaling above).
 
 **Switching an existing install** keeps its blobs in two steps:
 

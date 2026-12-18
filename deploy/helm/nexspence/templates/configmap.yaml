@@ -88,8 +88,8 @@ data:
   # this key meant storage.type: s3 in values had zero effect on the running
   # app, which stayed on "local" (its own default) regardless.
   {{- $storageType := .Values.storage.type }}
-  {{- if not (or (eq $storageType "local") (eq $storageType "s3") (eq $storageType "azure")) }}
-  {{- fail (printf "storage.type must be local, s3 or azure, got %q" $storageType) }}
+  {{- if not (or (eq $storageType "local") (eq $storageType "s3") (eq $storageType "azure") (eq $storageType "gcs")) }}
+  {{- fail (printf "storage.type must be local, s3, azure or gcs, got %q" $storageType) }}
   {{- end }}
   NEXSPENCE_STORAGE_DEFAULT_TYPE: {{ $storageType | quote }}
   {{- if eq $storageType "local" }}
@@ -109,6 +109,12 @@ data:
   NEXSPENCE_STORAGE_AZURE_ACCOUNT_NAME: {{ .Values.storage.azure.accountName | quote }}
   NEXSPENCE_STORAGE_AZURE_ENDPOINT: {{ .Values.storage.azure.endpoint | quote }}
   NEXSPENCE_STORAGE_AZURE_SKIP_TLS_VERIFY: {{ .Values.storage.azure.skipTLSVerify | quote }}
+  {{- else if eq $storageType "gcs" }}
+  # The service account key (storage.gcs.credentials_json) is a credential and
+  # goes through the Secret or storage.gcs.existingSecret, never here.
+  NEXSPENCE_STORAGE_GCS_BUCKET: {{ .Values.storage.gcs.bucket | quote }}
+  NEXSPENCE_STORAGE_GCS_ENDPOINT: {{ .Values.storage.gcs.endpoint | quote }}
+  NEXSPENCE_STORAGE_GCS_ANONYMOUS: {{ .Values.storage.gcs.anonymous | quote }}
   {{- end }}
 {{- if .Values.config.docker.subdomainConnector.aliases }}
 ---

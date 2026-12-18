@@ -5,6 +5,7 @@ import { Activity, Archive, ArrowRightLeft, ArrowUpCircle, CheckCircle, ChevronD
 import { nexusApi, nexspenceApi, apiClient, apiErrorMessage, ImportRepoStats, RestoreFailure, RestoreStats, ServiceStatus, RoutingRule, RoutingRuleInput, ReplicationRule, ReplicationHistory, ReplicationRuleInput, AuthConfig, BackupSettings, BackupSettingsInput } from '@/api/client'
 const MonitoringView = lazy(() => import('@/pages/MonitoringPage').then(m => ({ default: m.MonitoringView })))
 import { Select } from '@/components/Select'
+import { GCS_CREDENTIAL_HINTS, GCS_CREDENTIAL_OPTIONS, gcsConfigPayload, gcsCreateValidation, gcsCredentialLabel, gcsCredentialMode, gcsEditPayload, gcsEditValidation, type GcsCredentialMode, type GcsForm } from '@/components/gcsCredential'
 import { Truncated } from '@/components/Truncated'
 import { HoloButton, HoloInput, HoloModal, HoloTabs, HoloCard, HoloTabItem, Wizard } from '@/components/holo'
 import { MigrationRepoPicker } from '@/pages/MigrationRepoPicker'
@@ -1918,6 +1919,11 @@ function BlobStoreDetailModal({ name, blobStores: _blobStores, onClose }: { name
   const [editAzEndpoint, setEditAzEndpoint]       = useState('')
   const [editAzSkipTLS, setEditAzSkipTLS]         = useState(false)
   const [editAzCredentialMode, setEditAzCredentialMode] = useState<AzureCredentialMode>('entra_id')
+  const [editGcsBucket, setEditGcsBucket]     = useState('')
+  const [editGcsEndpoint, setEditGcsEndpoint] = useState('')
+  const [editGcsMode, setEditGcsMode]         = useState<GcsCredentialMode>('adc')
+  const [editGcsJson, setEditGcsJson]         = useState('')
+  const editGcsForm = (): GcsForm => ({ bucket: editGcsBucket, endpoint: editGcsEndpoint, mode: editGcsMode, credentialsJson: editGcsJson })
   const [editErr, setEditErr]             = useState('')
   const delMut = useMutation({
     mutationFn: () => nexusApi.deleteBlobStore(name),
@@ -1963,6 +1969,10 @@ function BlobStoreDetailModal({ name, blobStores: _blobStores, onClose }: { name
         }
         config = { container: editAzContainer, account_name: editAzAccount,
           endpoint: editAzEndpoint, skip_tls_verify: editAzSkipTLS, ...credentials }
+      } else if (bs.type === 'gcs') {
+        // bucket and endpoint always go out: the server drops a non-secret key
+        // an edit omits. The key is sent only when a new one is pasted.
+        config = gcsEditPayload(bs.config, editGcsForm())
       } else {
         config = { path: editPath }
       }
@@ -2019,6 +2029,10 @@ function BlobStoreDetailModal({ name, blobStores: _blobStores, onClose }: { name
     setEditAzEndpoint((cfg.endpoint as string) ?? '')
     setEditAzSkipTLS(cfg.skip_tls_verify === true)
     setEditAzCredentialMode(azureCredentialMode(cfg))
+    setEditGcsBucket((cfg.bucket as string) ?? '')
+    setEditGcsEndpoint((cfg.endpoint as string) ?? '')
+    setEditGcsMode(gcsCredentialMode(cfg))
+    setEditGcsJson('')
     setEditErr('')
     setEditing(true)
   }
@@ -2033,6 +2047,13 @@ function BlobStoreDetailModal({ name, blobStores: _blobStores, onClose }: { name
       }
       if (selectedField && values[selectedField].trim() === '' && azureCredentialMode(bs.config) !== editAzCredentialMode) {
         setEditErr(`Enter a ${azureCredentialOptions.find(o => o.value === editAzCredentialMode)?.label ?? 'credential'} or select Entra ID identity.`)
+        return
+      }
+    }
+    if (bs?.type === 'gcs') {
+      const msg = gcsEditValidation(bs.config, editGcsForm())
+      if (msg) {
+        setEditErr(msg)
         return
       }
     }
@@ -2099,6 +2120,22 @@ function BlobStoreDetailModal({ name, blobStores: _blobStores, onClose }: { name
                 <span style={{ color: 'var(--holo-text-dim)' }}>Credential</span>
                 <span style={{ color: 'var(--holo-text)', fontSize: 12 }}>
                   {azureCredentialLabel(bs.config)}
+                </span>
+              </>
+            )}
+            {bs.type === 'gcs' && bs.config && (
+              <>
+                <span style={{ color: 'var(--holo-text-dim)' }}>Endpoint</span>
+                <span style={{ color: 'var(--holo-text)', fontFamily: 'monospace', fontSize: 12 }}>
+                  {(bs.config.endpoint as string) || 'Google Cloud public endpoint'}
+                </span>
+                <span style={{ color: 'var(--holo-text-dim)' }}>Bucket</span>
+                <span style={{ color: 'var(--holo-text)', fontFamily: 'monospace', fontSize: 12 }}>
+                  {(bs.config.bucket as string) || '—'}
+                </span>
+                <span style={{ color: 'var(--holo-text-dim)' }}>Credential</span>
+                <span style={{ color: 'var(--holo-text)', fontSize: 12 }}>
+                  {gcsCredentialLabel(bs.config)}
                 </span>
               </>
             )}
@@ -2248,13 +2285,50 @@ function BlobStoreDetailModal({ name, blobStores: _blobStores, onClose }: { name
                     Presigned URLs need an account key or Entra ID; Azure lifecycle policies are account-scoped.
                   </div>
                 </div>
+              ) : bs.type === 'gcs' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <div>
+                      <label style={{ fontSize: 11, color: 'var(--holo-text-faint)', display: 'block', marginBottom: 3 }}>Bucket</label>
+                      <HoloInput value={editGcsBucket} onChange={e => setEditGcsBucket(e.target.value)} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: 11, color: 'var(--holo-text-faint)', display: 'block', marginBottom: 3 }}>Authentication</label>
+                      <Select value={editGcsMode} onChange={v => { setEditGcsMode(v as GcsCredentialMode); setEditErr('') }} options={GCS_CREDENTIAL_OPTIONS} />
+                    </div>
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 11, color: 'var(--holo-text-faint)', display: 'block', marginBottom: 3 }}>Endpoint (leave empty for storage.googleapis.com)</label>
+                    <HoloInput value={editGcsEndpoint} onChange={e => setEditGcsEndpoint(e.target.value)} placeholder="http://localhost:4443 (emulator)" />
+                  </div>
+                  {editGcsMode === 'json' && (
+                    <div>
+                      <label style={{ fontSize: 11, color: 'var(--holo-text-faint)', display: 'block', marginBottom: 3 }}>
+                        Service account key {bs.config?.credentials_json_set === true ? '(stored — leave blank to keep)' : '(not set)'}
+                      </label>
+                      <textarea
+                        className="holo-input"
+                        rows={5}
+                        spellCheck={false}
+                        autoComplete="off"
+                        style={{ fontFamily: 'monospace', fontSize: 12, resize: 'vertical' as const }}
+                        value={editGcsJson}
+                        onChange={e => setEditGcsJson(e.target.value)}
+                        placeholder={bs.config?.credentials_json_set === true ? 'unchanged' : 'Paste the service account key (JSON)'}
+                      />
+                    </div>
+                  )}
+                  <div role="note" style={{ fontSize: 11, color: 'var(--holo-text-faint)', marginTop: 3 }}>
+                    {GCS_CREDENTIAL_HINTS[editGcsMode]}
+                  </div>
+                </div>
               ) : (
                 <div>
                   <label style={{ fontSize: 11, color: 'var(--holo-text-faint)', display: 'block', marginBottom: 3 }}>Path</label>
                   <HoloInput value={editPath} onChange={e => setEditPath(e.target.value)} />
                 </div>
               )}
-              {editErr && <div style={{ marginTop: 8, color: 'var(--holo-red)', fontSize: 12 }}>{editErr}</div>}
+              {editErr && <div role="alert" style={{ marginTop: 8, color: 'var(--holo-red)', fontSize: 12 }}>{editErr}</div>}
               <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
                 <HoloButton variant="primary" disabled={editMut.isPending} onClick={saveEdit}>
                   {editMut.isPending ? 'Saving…' : 'Save'}
@@ -2357,7 +2431,7 @@ function BlobStoreDetailModal({ name, blobStores: _blobStores, onClose }: { name
 function CreateBlobStoreModal({ blobStores, localBasePath, onClose }: { blobStores: BlobStore[]; localBasePath: string; onClose: () => void }) {
   const qc = useQueryClient()
   const [name, setName] = useState('')
-  const [type, setType] = useState<'local' | 's3' | 'azure' | 'group'>('local')
+  const [type, setType] = useState<'local' | 's3' | 'azure' | 'gcs' | 'group'>('local')
   const [pathTouched, setPathTouched] = useState(false)
   const [path, setPath] = useState(() => joinLocalBlobPath(localBasePath, ''))
   const [bucket, setBucket] = useState('')
@@ -2375,6 +2449,11 @@ function CreateBlobStoreModal({ blobStores, localBasePath, onClose }: { blobStor
   const [azCredentialMode, setAzCredentialMode] = useState<AzureCredentialMode>('entra_id')
   const [azEndpoint, setAzEndpoint] = useState('')
   const [azSkipTLS, setAzSkipTLS] = useState(false)
+  const [gcsBucket, setGcsBucket] = useState('')
+  const [gcsEndpoint, setGcsEndpoint] = useState('')
+  const [gcsMode, setGcsMode] = useState<GcsCredentialMode>('adc')
+  const [gcsJson, setGcsJson] = useState('')
+  const gcsForm: GcsForm = { bucket: gcsBucket, endpoint: gcsEndpoint, mode: gcsMode, credentialsJson: gcsJson }
   const [quotaGB, setQuotaGB] = useState('')
   const [err, setErr] = useState('')
   const [testResult, setTestResult] = useState<{ ok: boolean; error?: string } | null>(null)
@@ -2407,6 +2486,8 @@ function CreateBlobStoreModal({ blobStores, localBasePath, onClose }: { blobStor
         : type === 'azure'
         ? { container: azContainer, account_name: azAccount, endpoint: azEndpoint, skip_tls_verify: azSkipTLS,
             ...azureCredentialPayload(azCredentialMode, { account_key: azAccountKey, connection_string: azConnStr, sas_token: azSas }) }
+        : type === 'gcs'
+        ? gcsConfigPayload(gcsForm)
         : {}
       if (type === 'group') {
         config.fill_policy = groupFillPolicy
@@ -2436,6 +2517,8 @@ function CreateBlobStoreModal({ blobStores, localBasePath, onClose }: { blobStor
         : type === 'azure'
         ? { container: azContainer, account_name: azAccount, endpoint: azEndpoint, skip_tls_verify: azSkipTLS,
             ...azureCredentialPayload(azCredentialMode, { account_key: azAccountKey, connection_string: azConnStr, sas_token: azSas }) }
+        : type === 'gcs'
+        ? gcsConfigPayload(gcsForm)
         : { bucket, region, endpoint, prefix, access_key: accessKey, secret_key: secretKey, skip_tls_verify: skipTLS }
       const res = await nexusApi.testBlobStore(type === 'group' ? 'local' : type, cfg)
       if (seq !== testReqSeq.current) return // a field changed since this test started
@@ -2463,8 +2546,8 @@ function CreateBlobStoreModal({ blobStores, localBasePath, onClose }: { blobStor
           <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--holo-text-dim)', marginBottom: 4, display: 'block' }}>Type</label>
           <Select
             value={type}
-            onChange={v => { testReqSeq.current++; setType(v as 'local' | 's3' | 'azure' | 'group'); setTestResult(null) }}
-            options={[{ value: 'local', label: 'Local filesystem' }, { value: 's3', label: 'S3-compatible' }, { value: 'azure', label: 'Azure Blob Storage' }, { value: 'group', label: 'Group' }]}
+            onChange={v => { testReqSeq.current++; setType(v as 'local' | 's3' | 'azure' | 'gcs' | 'group'); setTestResult(null) }}
+            options={[{ value: 'local', label: 'Local filesystem' }, { value: 's3', label: 'S3-compatible' }, { value: 'azure', label: 'Azure Blob Storage' }, { value: 'gcs', label: 'Google Cloud Storage' }, { value: 'group', label: 'Group' }]}
           />
         </div>
         {type === 'local' && (
@@ -2581,6 +2664,46 @@ function CreateBlobStoreModal({ blobStores, localBasePath, onClose }: { blobStor
             </div>
           </>
         )}
+        {type === 'gcs' && (
+          <>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div>
+                <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--holo-text-dim)', marginBottom: 4, display: 'block' }}>Bucket</label>
+                <HoloInput value={gcsBucket} onChange={e => { testReqSeq.current++; setTestResult(null); setGcsBucket(e.target.value) }} placeholder="must already exist" />
+              </div>
+              <div>
+                <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--holo-text-dim)', marginBottom: 4, display: 'block' }}>Authentication</label>
+                <Select
+                  value={gcsMode}
+                  onChange={v => { testReqSeq.current++; setTestResult(null); setGcsMode(v as GcsCredentialMode) }}
+                  options={GCS_CREDENTIAL_OPTIONS}
+                />
+              </div>
+            </div>
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--holo-text-dim)', marginBottom: 4, display: 'block' }}>Endpoint (leave empty for storage.googleapis.com)</label>
+              <HoloInput value={gcsEndpoint} onChange={e => { testReqSeq.current++; setTestResult(null); setGcsEndpoint(e.target.value) }} placeholder="http://localhost:4443 (emulator)" />
+            </div>
+            {gcsMode === 'json' && (
+              <div>
+                <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--holo-text-dim)', marginBottom: 4, display: 'block' }}>Service account key</label>
+                <textarea
+                  className="holo-input"
+                  rows={5}
+                  spellCheck={false}
+                  autoComplete="off"
+                  style={{ fontFamily: 'monospace', fontSize: 12, resize: 'vertical' as const }}
+                  value={gcsJson}
+                  onChange={e => { testReqSeq.current++; setTestResult(null); setGcsJson(e.target.value) }}
+                  placeholder="Paste the service account key (JSON)"
+                />
+              </div>
+            )}
+            <div role="note" style={{ fontSize: 11, color: 'var(--holo-text-faint)', marginTop: 3 }}>
+              {GCS_CREDENTIAL_HINTS[gcsMode]}
+            </div>
+          </>
+        )}
         {type === 'group' && (
           <div>
             <div style={{ marginBottom: 12 }}>
@@ -2644,11 +2767,15 @@ function CreateBlobStoreModal({ blobStores, localBasePath, onClose }: { blobStor
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
           <HoloButton onClick={onClose}>Cancel</HoloButton>
           {type !== 'group' && (
-            <HoloButton onClick={handleTest} disabled={testBusy || !name.trim() || (type === 's3' && !bucket.trim()) || (type === 'azure' && !azContainer.trim())}>
+            <HoloButton onClick={handleTest} disabled={testBusy || !name.trim() || (type === 's3' && !bucket.trim()) || (type === 'azure' && !azContainer.trim()) || (type === 'gcs' && !gcsBucket.trim())}>
               {testBusy ? 'Testing…' : 'Test Connection'}
             </HoloButton>
           )}
-          <HoloButton variant="primary" disabled={!name.trim() || mut.isPending} onClick={() => { setErr(''); mut.mutate() }}>
+          <HoloButton variant="primary" disabled={!name.trim() || mut.isPending} onClick={() => {
+            const gcsErr = type === 'gcs' ? gcsCreateValidation(gcsForm) : null
+            setErr(gcsErr ?? '')
+            if (!gcsErr) mut.mutate()
+          }}>
             {mut.isPending ? 'Creating…' : 'Create'}
           </HoloButton>
         </div>

@@ -19,7 +19,7 @@ replicaCount: 1
 # reschedules, and never mounted by two pods at once during a rollout, which a
 # Deployment on a ReadWriteOnce volume can deadlock on. Per-pod volumes cannot
 # be shared, so that layout is limited to one replica; for more, use a shared
-# storage.local.existingClaim (ReadWriteMany) or s3/azure storage.
+# storage.local.existingClaim (ReadWriteMany) or s3/azure/gcs storage.
 # Switching an existing install keeps its blobs in two steps: first upgrade to
 # this chart version as a Deployment (that marks the chart's PVC to be kept),
 # then switch with storage.local.existingClaim="<release>-nexspence-blobs".
@@ -248,7 +248,7 @@ externalRedis:
   existingSecretKey: "password"
   db: 0
 
-# -- Blob storage: "local", "s3" or "azure"
+# -- Blob storage: "local", "s3", "azure" or "gcs"
 storage:
   type: local
   local:
@@ -307,6 +307,32 @@ storage:
     # -- Accept the endpoint's TLS certificate without verifying it. For an
     # on-prem emulator / private CA; prefer trusting the CA.
     skipTLSVerify: false
+  gcs:
+    # -- Filled when storage.type=gcs. The bucket must already exist.
+    bucket: ""
+    # -- Custom endpoint (scheme://host[:port]), e.g. an emulator. Empty uses
+    # https://storage.googleapis.com.
+    endpoint: ""
+    # -- Send no credentials at all. Only for an emulator, and only with an
+    # endpoint.
+    anonymous: false
+    # -- A service account key (JSON, type service_account). Prefer
+    # existingSecret below — a plaintext value here tends to end up committed
+    # to a values file. Uncomment only if you genuinely have no existing
+    # Secret to point at. The key never goes into the ConfigMap.
+    # credentialsJson: ""
+    # -- Reference an existing Secret holding the service account key.
+    existingSecret: ""
+    existingSecretKey: "credentials.json"
+    # With no key and anonymous false, the store authenticates with the pod's
+    # Application Default Credentials (GKE Workload Identity; set
+    # serviceAccount.annotations accordingly). That needs
+    # config.outbound.cloudAuth.gcp.enabled=true and the endpoint's host
+    # (storage.googleapis.com by default) in
+    # config.outbound.cloudAuth.gcp.allowedHosts; an empty allowedHosts keeps
+    # the server default, which does not include it, and the server refuses to
+    # start. See values-examples/gcs-workload-identity.yaml and
+    # docs/gcp-workload-identity.md.
 
 # -- OpenTelemetry distributed tracing (HTTP, DB, blob-store, background jobs,
 # cross-instance replication). Off by default — nexspence ships no trace

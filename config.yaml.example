@@ -82,6 +82,14 @@ storage:
   #   skip_tls_verify: false
   #   # leave every credential empty to use the host's Entra ID identity
   #   # (managed identity, az CLI login); presigning then uses user delegation SAS
+  # gcs:                            # default_type: "gcs"; the bucket must already exist
+  #   bucket: "nexspence-blobs"
+  #   endpoint: ""                  # empty = https://storage.googleapis.com; e.g. http://localhost:4443 (emulator)
+  #   credentials_json: ""          # service account key (type service_account); only sent to *.googleapis.com
+  #   anonymous: false              # no credentials at all: emulators only, with an endpoint
+  #   # leave credentials_json empty to use the host's Application Default
+  #   # Credentials (GKE Workload Identity, gcloud); that needs
+  #   # outbound.cloud_auth.gcp.enabled and the endpoint's host in its allowed_hosts
 
 auth:
   jwt_secret: "CHANGE_ME_AT_LEAST_32_CHARACTERS_LONG"   # from source / native install: set this (or NEXSPENCE_AUTH_JWT_SECRET) — server refuses to start with this placeholder unless allow_insecure_defaults=true. The Docker image and Helm chart auto-generate a unique secret when it is unset, so you don't set it there.

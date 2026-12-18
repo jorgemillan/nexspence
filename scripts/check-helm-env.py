@@ -38,6 +38,12 @@ RENDERS = [
      "--set", "storage.s3.accessKey=k", "--set", "storage.s3.secretKey=s"],
     ["--set", "storage.type=azure", "--set", "storage.azure.container=c",
      "--set", "storage.azure.accountName=acct"],
+    # The service account key is only emitted when set, inline (Secret) or
+    # from an existing Secret (secretKeyRef); one render for each path.
+    ["--set", "storage.type=gcs", "--set", "storage.gcs.bucket=b",
+     "--set", "storage.gcs.credentialsJson=k"],
+    ["--set", "storage.type=gcs", "--set", "storage.gcs.bucket=b",
+     "--set", "storage.gcs.existingSecret=gcs-key"],
     ["--set", "config.docker.subdomainConnector.enabled=true"],
     # Unset by default so the server default applies, which would keep this env
     # name out of the check.

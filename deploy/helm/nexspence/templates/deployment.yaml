@@ -1,7 +1,7 @@
 {{- $kind := include "nexspence.workloadKind" . }}
 {{- $perPodBlobs := include "nexspence.perPodBlobs" . }}
 {{- if and $perPodBlobs (or .Values.autoscaling.enabled (gt (int .Values.replicaCount) 1)) }}
-{{- fail "workloadKind=StatefulSet with chart-managed local storage gives every pod its own blob volume, so more than one replica would split the repository across them. Use one replica, a shared storage.local.existingClaim (ReadWriteMany), or s3/azure storage." }}
+{{- fail "workloadKind=StatefulSet with chart-managed local storage gives every pod its own blob volume, so more than one replica would split the repository across them. Use one replica, a shared storage.local.existingClaim (ReadWriteMany), or s3/azure/gcs storage." }}
 {{- end }}
 apiVersion: apps/v1
 kind: {{ $kind }}
@@ -193,6 +193,13 @@ spec:
                   name: {{ .Values.storage.azure.existingSecret }}
                   key: {{ .Values.storage.azure.existingSecretKey | default "account-key" }}
             {{- end }}
+            {{- end }}
+            {{- if and (eq .Values.storage.type "gcs") .Values.storage.gcs.existingSecret }}
+            - name: NEXSPENCE_STORAGE_GCS_CREDENTIALS_JSON
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.storage.gcs.existingSecret }}
+                  key: {{ .Values.storage.gcs.existingSecretKey | default "credentials.json" }}
             {{- end }}
             {{- if and .Values.redis.enabled .Values.redis.auth.existingSecret }}
             - name: NEXSPENCE_REDIS_PASSWORD

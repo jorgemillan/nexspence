@@ -255,7 +255,9 @@ type BlobStore interface {
 
 Implementations:
 - `LocalBlobStore` — atomic writes via temp file + rename; `storage/local.go`
-- `S3BlobStore` — AWS SDK v2; works with MinIO, AWS, Ceph, Backblaze, GCS; `storage/s3.go`
+- `S3BlobStore` — AWS SDK v2; works with MinIO, AWS, Ceph, Backblaze, and GCS
+  through its S3-compatible XML API (the native `GCSBlobStore` below is the
+  usual choice for GCS); `storage/s3.go`
 - `AzureBlobStore` — azblob block blobs in one container per store; shared key,
   connection string, SAS token or Entra ID; streaming `Put`, presign via SAS,
   O(N) chunked append via staged blocks + `.append-meta` side-blob;
@@ -266,6 +268,20 @@ Implementations:
   commit list that mixes widths (Azurite does not — no emulator test can
   catch it), and an Entra ID store caches its user delegation key rather
   than minting one per presigned URL.
+- `GCSBlobStore` — `cloud.google.com/go/storage` on the JSON API, one bucket per
+  store; the server's Application Default Credentials (through
+  `internal/cloudauth`, governed by `outbound.cloud_auth.gcp`), a service
+  account key, or anonymous for emulators. The SDK gets its own HTTP client
+  whose transport checks every request's host (redirects and resumable upload
+  URLs included) before the token is attached; failures reach artifact
+  clients as fixed per-class messages. Streaming `Put` (resumable uploads,
+  bounded retries); append keeps numbered parts under `_append/<session>/` and
+  `FinalizeAppend` composes them in a 32-source tree, so a repeated finalize
+  writes the same bytes and other nodes can continue a session. Stores on the
+  same bucket through any Google host (and an `s3` store on
+  `storage.googleapis.com`) share one physical identity for GC. No presigning
+  or lifecycle; `storage/gcs.go`, `gcs_append.go`, `gcs_config.go`,
+  `gcs_transport.go`. See `docs/gcp-workload-identity.md`.
 
 ---
 

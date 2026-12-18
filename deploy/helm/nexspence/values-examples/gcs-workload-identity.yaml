@@ -1,0 +1,38 @@
+# Google Cloud Storage with GKE Workload Identity.
+# Replace the annotation with the Google service account the Kubernetes
+# service account impersonates, or drop it and grant the bucket role to the
+# Kubernetes service account's principal directly. The bucket must already
+# exist, and the identity only needs a role on that bucket (see
+# docs/gcp-workload-identity.md).
+serviceAccount:
+  create: true
+  name: nexspence
+  annotations:
+    iam.gke.io/gcp-service-account: "nexspence@my-project.iam.gserviceaccount.com"
+
+storage:
+  type: gcs
+  gcs:
+    bucket: nexspence-blobs
+    # Workload Identity supplies the credential: leave the key unset and
+    # existingSecret empty.
+    endpoint: ""
+    existingSecret: ""
+
+config:
+  baseURL: "https://nexspence.example.com"
+  allowInsecureDefaults: false
+  adminPassword: "replace-with-a-strong-password"
+  outbound:
+    cloudAuth:
+      gcp:
+        # The store uses the pod's Application Default Credentials, which the
+        # server only hands out when the GCP provider is enabled and the
+        # endpoint's host is listed. The list replaces the server default, so
+        # keep *.pkg.dev if proxy repositories use remote_auth "gcp" against
+        # Artifact Registry. Listing storage.googleapis.com lets any nx-admin
+        # point a gcs blob store at any bucket this identity can reach.
+        enabled: true
+        allowedHosts:
+          - "*.pkg.dev"
+          - "storage.googleapis.com"

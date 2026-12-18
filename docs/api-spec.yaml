@@ -1127,6 +1127,48 @@ paths:
         '201': { description: Created }
         '400': { description: Invalid config or unreachable container }
 
+  /service/rest/v1/blobstores/gcs:
+    post:
+      tags: [BlobStores]
+      summary: Create Google Cloud Storage blob store
+      description: >
+        Native extension beyond the Nexus surface. The bucket must already exist.
+        The store authenticates with one of: the server's Application Default
+        Credentials (send neither credentials_json nor anonymous), which needs
+        outbound.cloud_auth.gcp.enabled and the endpoint's host in
+        outbound.cloud_auth.gcp.allowed_hosts; a service account key in
+        credentials_json, whose token only goes to storage.googleapis.com or
+        another *.googleapis.com host; or nothing at all (anonymous, emulators
+        only, with an endpoint). Only the four keys below are accepted, with
+        these types. The key is never returned by a read; responses carry
+        `credentials_json_set: true` instead, and an update that omits it keeps
+        the stored one (an empty string removes it). An update's config replaces
+        the other keys, so send bucket and endpoint every time.
+      operationId: createGCSBlobStore
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, config]
+              properties:
+                name: { type: string }
+                quotaBytes: { type: integer, nullable: true }
+                config:
+                  type: object
+                  required: [bucket]
+                  additionalProperties: false
+                  properties:
+                    bucket:               { type: string, description: "Existing bucket (GCS bucket naming rules)" }
+                    endpoint:             { type: string, description: "scheme://host[:port]; empty means https://storage.googleapis.com" }
+                    credentials_json:     { type: string, writeOnly: true, description: "Service account key (type service_account), at most 64 KiB" }
+                    anonymous:            { type: boolean, description: "Send no credentials; emulators only, requires endpoint" }
+                    credentials_json_set: { type: boolean, readOnly: true, description: "In responses: a key is stored" }
+      responses:
+        '201': { description: Created; the config comes back with credentials_json replaced by credentials_json_set }
+        '400': { description: Invalid config (the message names the key), endpoint not allowed or provider disabled }
+
   # ── Cleanup Policies ─────────────────────────────────────────
 
   /service/rest/v1/cleanup-policies:

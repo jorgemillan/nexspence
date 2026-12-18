@@ -14,6 +14,9 @@ The identity is whatever ADC finds in the server's environment:
   by `GOOGLE_APPLICATION_CREDENTIALS`.
 - **A workstation:** `gcloud auth application-default login`.
 
+The same identity, under the same switch and host list, also authenticates
+Google Cloud Storage blob stores; see [Blob storage (GCS)](#blob-storage-gcs).
+
 The recommended deployment is Workload Identity on GKE or workload identity
 federation elsewhere: neither involves a key. A service account key file
 pointed at by `GOOGLE_APPLICATION_CREDENTIALS` also works, but keeping that key
@@ -288,3 +291,170 @@ The account needs the same reader role.
     package. Member order and routing rules are what prevent it.
 - **Docker blobs.** Artifact Registry redirects blob downloads to other hosts;
   those requests never carry the token.
+
+## Blob storage (GCS)
+
+A blob store of type `gcs` keeps blobs in a Google Cloud Storage bucket, either
+created through the API or the UI (`POST /service/rest/v1/blobstores/gcs`) or
+as the default store (`storage.default_type: gcs`). The bucket must already
+exist; Nexspence never creates or configures it. A store authenticates in one
+of three ways:
+
+- **Application Default Credentials (ADC)**, with neither `credentials_json`
+  nor `anonymous`: the server's own identity, exactly as for proxy
+  repositories above (GKE Workload Identity, workload identity federation from
+  EKS or another cluster, a workstation's `gcloud` login).
+- **A service account key**, `credentials_json` (`type: service_account`). Its
+  token is requested with the
+  `https://www.googleapis.com/auth/devstorage.read_write` scope and only goes
+  to `storage.googleapis.com` or another `*.googleapis.com` host, whatever
+  `allowed_hosts` says; the key's own `token_uri` must be one of Google's.
+- **Anonymous**, `anonymous: true` with an `endpoint`: no credentials at all,
+  for an emulator such as fake-gcs-server.
+
+### ADC: the provider switch and the host list
+
+A store in ADC mode uses `outbound.cloud_auth.gcp` like a `gcp` proxy does:
+
+- `outbound.cloud_auth.gcp.enabled` must be `true`, and the host of the
+  store's `endpoint` (`storage.googleapis.com` when `endpoint` is empty) must be
+  in `outbound.cloud_auth.gcp.allowed_hosts`. Otherwise creating, editing or
+  testing the store answers `400` (or `ok: false`) naming the key, a stored
+  store refuses its requests without asking for a token, and a server with
+  `storage.default_type: gcs` in ADC mode does not start.
+- **The default list does not include `storage.googleapis.com`.** Adding it (or
+  another endpoint) is the operator's decision. Once it is listed, any
+  `nx-admin` can point a `gcs` blob store at any bucket the server's identity
+  can reach, so give that identity a role on the Nexspence bucket only (IAM
+  below), never on the project.
+- **One switch and one list for proxies and stores.** Turning `enabled` off or
+  trimming `allowed_hosts` to harden the proxies also cuts the ADC blob stores,
+  and the other way round. `allowed_hosts` replaces the default, so keep the
+  Artifact Registry entries you rely on next to `storage.googleapis.com`.
+- **One token.** Proxies and stores share the server's token, its renewal and
+  the 5-second memory of a failed fetch: when no token can be obtained, both
+  fail together for those seconds.
+
+```yaml
+outbound:
+  cloud_auth:
+    gcp:
+      enabled: true
+      allowed_hosts:
+        - "storage.googleapis.com"   # plus the Artifact Registry entries, if any
+```
+
+A store with `credentials_json` or `anonymous` depends on neither key.
+
+### IAM
+
+Grant the identity a role **on the bucket**, not on the project. The store
+lists, reads, writes, composes and deletes objects; it does not read or change
+the bucket's own settings. `roles/storage.objectAdmin` on the bucket covers
+that:
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://nexspence-blobs \
+  --member="$MEMBER" \
+  --role=roles/storage.objectAdmin
+```
+
+`$MEMBER` is the same as for Artifact Registry: the Kubernetes ServiceAccount's
+principal, a linked Google service account (with the
+`iam.gke.io/gcp-service-account` annotation on the chart's
+`serviceAccount.annotations`), the workload identity federation principal, or
+the service account whose key is in `credentials_json`. A store whose identity
+lacks the role fails its connection test with an access-denied message (with
+`credentials_json`, it names the key's `client_email`); repository clients
+only ever see a fixed message.
+
+### Server and chart configuration
+
+| Key | Env | Default | Meaning |
+| --- | --- | --- | --- |
+| `storage.default_type` | `NEXSPENCE_STORAGE_DEFAULT_TYPE` | `local` | `gcs` puts the default stores on the bucket below |
+| `storage.gcs.bucket` | `NEXSPENCE_STORAGE_GCS_BUCKET` | `""` | Existing bucket |
+| `storage.gcs.endpoint` | `NEXSPENCE_STORAGE_GCS_ENDPOINT` | `""` | `scheme://host[:port]`; empty means `https://storage.googleapis.com` |
+| `storage.gcs.credentials_json` | `NEXSPENCE_STORAGE_GCS_CREDENTIALS_JSON` | `""` | Service account key; empty means ADC |
+| `storage.gcs.anonymous` | `NEXSPENCE_STORAGE_GCS_ANONYMOUS` | `false` | No credentials (emulators only, with `endpoint`) |
+
+With `storage.default_type: gcs` the server checks these settings at startup,
+after `outbound.cloud_auth`, and refuses to start with a message naming the
+key: ADC with the provider off or the endpoint's host not listed, an invalid
+key (any `type` other than `service_account`, including `external_account`),
+or `anonymous` without an `endpoint`. It then lists the bucket once and does
+not start if that fails (missing bucket, access denied, no credentials). The
+seeded `default` and `docker` stores become `gcs` stores only while they hold
+no repositories, assets or bytes; otherwise the server refuses to start rather
+than move them. With the Helm chart, set `storage.type=gcs` and
+`storage.gcs.*`; the key goes in a Secret, ideally `storage.gcs.existingSecret`,
+never in the ConfigMap. `deploy/helm/nexspence/values-examples/gcs-workload-identity.yaml`
+is a GKE Workload Identity example.
+
+### Egress
+
+A `gcs` store, and the client that exchanges a service account key for a
+token at its `token_uri`, connect through the standard proxy environment
+variables (`HTTPS_PROXY`, `NO_PROXY`), like the S3 and Azure stores. The
+server-wide `proxy.*` settings apply to the Security Token Service exchange
+of workload identity federation (above), not to the store. A store never
+follows a redirect, and every request, including the upload URL Google hands
+back, is checked against the store's allowed hosts before a token is attached.
+
+### Caveats
+
+- **Backups carry the key.** A backup export includes each blob store's
+  configuration, `credentials_json` included. A scheduled backup written to a
+  `gcs` store lands under `backups/` in that same bucket, next to the key it
+  contains: protect the bucket accordingly, or back up to another store.
+- **Bucket settings the store cannot override.** Soft delete keeps deleted
+  objects (and bills for them) for its retention window. A retention policy,
+  an object hold or a locked bucket makes deletes fail: garbage collection
+  reports them as errors and does not subtract them from the store's usage,
+  and backup retention cannot remove old backups. Colder storage classes
+  (Nearline, Coldline, Archive) charge for early deletion and for reads.
+  Writes, lists and composes are Class A operations, billed per request.
+  Google allows about one write per second to the same object name; the store
+  retries the `429` it gets beyond that.
+- **Chunked uploads.** Docker uploads by chunks and other appends keep their
+  parts under `_append/` in the bucket until the upload finishes; garbage
+  collection removes abandoned ones after its minimum age. A bucket lifecycle
+  rule that deletes `_append/` objects older than a few days is a reasonable
+  safety net, as long as its age is far above the longest upload.
+- **Do not share a bucket between an `s3` store and a `gcs` store.** An `s3`
+  store pointed at `storage.googleapis.com` (the S3-compatible XML API) and a
+  `gcs` store on the same bucket are treated as the same physical store, so
+  garbage collection on either keeps the other's blobs; the same holds for
+  any two `gcs` stores on one bucket through any Google host. Use one store
+  type per bucket.
+- **Mixed versions (HA and rolling upgrades).** A node without `gcs` support
+  cannot open a `gcs` store (`unknown blob store type "gcs"`). Create `gcs`
+  stores and set `storage.default_type: gcs` only once every node runs a
+  version that has them.
+- **Rollback.** Migration 041 only widens the allowed store types, and an older
+  version starts on a database that has it. Before going back to a version
+  without `gcs`:
+  1. With `storage.default_type: gcs`, the older version refuses the setting
+     and does not start. Move the repositories of the seeded `default` and
+     `docker` stores to another store with the blob store migration, then set
+     `default_type` back. With data still in those stores there is no simple
+     way back.
+  2. Repositories on a `gcs` store answer `500` (`unknown blob store type
+     "gcs"`) on the older version, and garbage collection skips the store
+     without deleting anything. Migrate them first if they must keep serving.
+  3. If an `s3` store and a `gcs` store share a bucket (see above), the older
+     version treats them as different stores again and garbage collection on
+     one can delete the other's blobs once they pass the minimum age. Migrate
+     or remove one of them first.
+  4. Optionally, run `migrate -d down` with the **current** version, the
+     server stopped, before switching images: the older image cannot run that
+     down migration. It keeps existing `gcs` rows, but any later insert or
+     update of such a row fails, including usage recomputation for every
+     store, so delete the `gcs` stores (after migrating their repositories)
+     beforehand. Without it, the older version works with migration 041
+     applied.
+  5. With the Helm chart, set `storage.type` back before `helm rollback`: an
+     older chart refuses `storage.type=gcs`.
+  6. Objects already in the bucket are left alone, including abandoned
+     `_append/` parts. Restoring a backup that has a `gcs` store on an older
+     version fails to create that store and carries on with the rest.
