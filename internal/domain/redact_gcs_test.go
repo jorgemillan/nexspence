@@ -52,3 +52,102 @@ func TestRedactedBlobStore_GCS_NonStringNoLeak(t *testing.T) {
 		require.NotContains(t, string(raw), "T50-SECRET-MARK")
 	}
 }
+
+// A gcs row that reached the database without the handler (a restored backup,
+// SQL) can carry keys outside the closed list of R2 (k), like a loose
+// private_key. Readers still get only bucket, endpoint, anonymous and the
+// credentials_json_set marker (R4).
+func TestRedactedBlobStore_GCS_ClosedList(t *testing.T) {
+	t.Parallel()
+	const pem = "-----BEGIN PRIVATE KEY-----\nT50-SECRET-MARK\n-----END PRIVATE KEY-----\n"
+	cases := []struct {
+		name string
+		cfg  map[string]any
+		want map[string]any
+	}{
+		{
+			name: "loose private key next to a json credential",
+			cfg: map[string]any{
+				"bucket": "t50-blobs", "endpoint": "https://storage.googleapis.com", "anonymous": false,
+				"credentials_json": `{"type":"service_account"}`,
+				"private_key":      pem, "private_key_id": "T50-SECRET-MARK", "client_email": "sa@p.iam.gserviceaccount.com",
+			},
+			want: map[string]any{
+				"bucket": "t50-blobs", "endpoint": "https://storage.googleapis.com", "anonymous": false,
+				"credentials_json_set": true,
+			},
+		},
+		{
+			name: "loose private key without credential",
+			cfg:  map[string]any{"bucket": "b", "private_key": pem, "private_key_id": "T50-SECRET-MARK"},
+			want: map[string]any{"bucket": "b"},
+		},
+		{
+			name: "credentials_json as an object",
+			cfg:  map[string]any{"bucket": "b", "credentials_json": map[string]any{"private_key": pem}},
+			want: map[string]any{"bucket": "b"},
+		},
+		{
+			name: "unknown key and keys of other store types",
+			cfg: map[string]any{
+				"bucket": "b", "anonymous": true, "endpoint": "http://gcs-fake:4443",
+				"x-extra": "T50-SECRET-MARK", "secret_key": "T50-SECRET-MARK", "path": "/data",
+				"credentials_json_set": false, "secret_key_set": true,
+			},
+			want: map[string]any{"bucket": "b", "anonymous": true, "endpoint": "http://gcs-fake:4443"},
+		},
+		{
+			name: "listed keys with the wrong type are dropped",
+			cfg: map[string]any{
+				"bucket":    map[string]any{"private_key": "T50-SECRET-MARK"},
+				"endpoint":  []any{"T50-SECRET-MARK"},
+				"anonymous": "T50-SECRET-MARK",
+			},
+			want: map[string]any{},
+		},
+		{
+			name: "endpoint with userinfo loses it",
+			cfg:  map[string]any{"bucket": "b", "endpoint": "https://user:T50-SECRET-MARK@storage.googleapis.com"},
+			want: map[string]any{"bucket": "b", "endpoint": "https://storage.googleapis.com"},
+		},
+		{
+			name: "endpoint that does not parse is dropped",
+			cfg:  map[string]any{"bucket": "b", "endpoint": "https://user:T50-SECRET-MARK@host:port%zz"},
+			want: map[string]any{"bucket": "b"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bs := BlobStore{Name: "gcs", Type: "gcs", Config: tc.cfg}
+			got := RedactedBlobStore(bs)
+			require.Equal(t, tc.want, got.Config)
+			raw, err := json.Marshal(got)
+			require.NoError(t, err)
+			require.NotContains(t, string(raw), "T50-SECRET-MARK")
+			require.NotContains(t, string(raw), "BEGIN PRIVATE KEY")
+		})
+	}
+}
+
+// The input map of a gcs store is left as it was, and a nil config stays nil.
+func TestRedactedBlobStore_GCS_DoesNotMutateInput(t *testing.T) {
+	t.Parallel()
+	cfg := map[string]any{"bucket": "b", "private_key": "T50-SECRET-MARK", "credentials_json": "{}"}
+	_ = RedactedBlobStore(BlobStore{Type: "gcs", Config: cfg})
+	require.Equal(t, map[string]any{"bucket": "b", "private_key": "T50-SECRET-MARK", "credentials_json": "{}"}, cfg)
+	require.Nil(t, RedactedBlobStore(BlobStore{Type: "gcs"}).Config)
+}
+
+// The closed list is only for gcs: the other types keep today's behavior of
+// stripping the listed secrets and passing every other key through (I2).
+func TestRedactedBlobStore_OtherTypesUnchanged(t *testing.T) {
+	t.Parallel()
+	for _, typ := range []string{"s3", "azure", "local", "group", "GCS", ""} {
+		cfg := map[string]any{"bucket": "b", "region": "eu", "private_key": "loose", "secret_key": "s", "path": "/p", "members": []any{"a"}}
+		got := RedactedBlobStore(BlobStore{Type: typ, Config: cfg})
+		require.Equal(t, map[string]any{
+			"bucket": "b", "region": "eu", "private_key": "loose", "secret_key_set": true, "path": "/p", "members": []any{"a"},
+		}, got.Config, typ)
+	}
+}

@@ -20,6 +20,7 @@ type Body = { name?: string; type?: string; config?: Record<string, unknown>; qu
 
 const KEY = '{\n  "type": "service_account",\n  "client_email": "sa@p.iam.gserviceaccount.com"\n}\n'
 const KEY_PLACEHOLDER = 'Paste the service account key (JSON)'
+const ENDPOINT_PLACEHOLDER = 'http://localhost:4443 (emulator)'
 const MARK = 'T50-SECRET-MARK'
 
 const gcsStore = {
@@ -379,5 +380,45 @@ describe('AdminPage — Google Cloud Storage blob stores', () => {
     await openDetail(gcsStore)
     fireEvent.click(await screen.findByRole('button', { name: /^Delete$/ }))
     expect(await screen.findByRole('alert')).toHaveTextContent(msg)
+  })
+
+  it('create modal: the gcs endpoint and key fields take the full form width', async () => {
+    const user = userEvent.setup()
+    await openCreate(user)
+    await pickMode(user, 'Application Default Credentials', 'Service account key (JSON)')
+    for (const el of [screen.getByPlaceholderText(ENDPOINT_PLACEHOLDER), screen.getByPlaceholderText(KEY_PLACEHOLDER)]) {
+      expect(el.style.width).toBe('100%')
+      expect(el.style.boxSizing).toBe('border-box')
+    }
+    // Only gcs: the azure endpoint keeps its layout.
+    await user.click(screen.getByRole('button', { name: /Google Cloud Storage/ }))
+    await user.click(await screen.findByRole('option', { name: 'Azure Blob Storage' }))
+    expect(screen.getByPlaceholderText('https://127.0.0.1:10000/devstoreaccount1').style.width).toBe('')
+  })
+
+  it('gcs edit: the endpoint and key fields take the full form width', async () => {
+    await openDetail(gcsStore, true)
+    for (const el of [screen.getByPlaceholderText(ENDPOINT_PLACEHOLDER), screen.getByPlaceholderText('unchanged')]) {
+      expect(el.style.width).toBe('100%')
+      expect(el.style.boxSizing).toBe('border-box')
+    }
+  })
+
+  it('create modal: the local key error clears when the mode or the key changes', async () => {
+    const user = userEvent.setup()
+    await openCreate(user)
+    await user.type(screen.getByPlaceholderText('must already exist'), 'nx-blobs')
+    await pickMode(user, 'Application Default Credentials', 'Service account key (JSON)')
+    await user.click(screen.getByRole('button', { name: /^Create$/ }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Paste a service account key (JSON)')
+
+    await pickMode(user, 'Service account key (JSON)', 'Application Default Credentials')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    await pickMode(user, 'Application Default Credentials', 'Service account key (JSON)')
+    await user.click(screen.getByRole('button', { name: /^Create$/ }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Paste a service account key (JSON)')
+    fireEvent.change(screen.getByPlaceholderText(KEY_PLACEHOLDER), { target: { value: KEY } })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })

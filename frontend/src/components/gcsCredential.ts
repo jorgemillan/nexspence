@@ -16,8 +16,9 @@ export const GCS_CREDENTIAL_OPTIONS: { value: GcsCredentialMode; label: string }
 export const GCS_CREDENTIAL_HINTS: Record<GcsCredentialMode, string> = {
   adc:
     "Uses the server's Google identity (GKE Workload Identity, workload identity federation or gcloud). " +
-    'The server administrator turns it on with outbound.cloud_auth.gcp.enabled and lists the endpoint host ' +
-    '(storage.googleapis.com by default) in outbound.cloud_auth.gcp.allowed_hosts.',
+    'The endpoint defaults to storage.googleapis.com. The server administrator turns it on with ' +
+    "outbound.cloud_auth.gcp.enabled and must add that host (or your endpoint's host) to " +
+    'outbound.cloud_auth.gcp.allowed_hosts: its default list does not include it.',
   json:
     'A service account key (type service_account). It is never shown again; its token only goes to ' +
     'storage.googleapis.com or another *.googleapis.com host.',

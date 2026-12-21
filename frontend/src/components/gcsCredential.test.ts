@@ -57,6 +57,15 @@ describe('gcsCredentialLabel', () => {
     expect(GCS_CREDENTIAL_HINTS.adc).toContain('outbound.cloud_auth.gcp.allowed_hosts')
     expect(GCS_CREDENTIAL_HINTS.anonymous).toContain('endpoint')
   })
+
+  it('the ADC hint says the default endpoint host must be added to allowed_hosts', () => {
+    // The default allowed_hosts of internal/config does not list
+    // storage.googleapis.com: the hint must not read as if it did.
+    expect(GCS_CREDENTIAL_HINTS.adc).toContain('The endpoint defaults to storage.googleapis.com')
+    expect(GCS_CREDENTIAL_HINTS.adc).toMatch(/add that host \(or your endpoint's host\) to outbound\.cloud_auth\.gcp\.allowed_hosts/)
+    expect(GCS_CREDENTIAL_HINTS.adc).toMatch(/default list does not include it/)
+    expect(GCS_CREDENTIAL_HINTS.adc).not.toContain('(storage.googleapis.com by default)')
+  })
 })
 
 describe('gcsConfigPayload', () => {

@@ -228,6 +228,8 @@ This is deliberate. Repointing a store that holds blobs would leave every existi
 3. Migrate each repository onto it: `POST /api/v1/repositories/<repo>/migrate-blob-store` with `{"targetStoreId": "<new-store-id>"}`. Follow progress via `GET /api/v1/repositories/<repo>/blob-store-migration`.
 4. Once no repository references the old seed stores and they are empty, set `storage.default_type: azure`.
 
+Migrate only between stores that point at different buckets or containers. The migration copies each blob to the target and then deletes it from the source; when both stores name the same bucket (two `s3` stores, an `s3` store on Google's XML API and a `gcs` store, or the seeded `default` and `docker` stores, which share the configured bucket), the copy lands on the same object and the delete removes it, so the migration finishes and the blobs are gone. See [gcp-workload-identity.md](gcp-workload-identity.md#caveats-1) for the alternatives.
+
 A fresh install is unaffected: its seed stores are empty, so they are converted on the first start.
 
 Changing only the credential of a store that already points at the same container (for example rotating an account key, or moving from an account key to workload identity) is **not** a target change and is applied automatically on start.

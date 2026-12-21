@@ -2299,7 +2299,7 @@ function BlobStoreDetailModal({ name, blobStores: _blobStores, onClose }: { name
                   </div>
                   <div>
                     <label style={{ fontSize: 11, color: 'var(--holo-text-faint)', display: 'block', marginBottom: 3 }}>Endpoint (leave empty for storage.googleapis.com)</label>
-                    <HoloInput value={editGcsEndpoint} onChange={e => setEditGcsEndpoint(e.target.value)} placeholder="http://localhost:4443 (emulator)" />
+                    <HoloInput value={editGcsEndpoint} onChange={e => setEditGcsEndpoint(e.target.value)} placeholder="http://localhost:4443 (emulator)" style={{ width: '100%', boxSizing: 'border-box' as const }} />
                   </div>
                   {editGcsMode === 'json' && (
                     <div>
@@ -2311,7 +2311,7 @@ function BlobStoreDetailModal({ name, blobStores: _blobStores, onClose }: { name
                         rows={5}
                         spellCheck={false}
                         autoComplete="off"
-                        style={{ fontFamily: 'monospace', fontSize: 12, resize: 'vertical' as const }}
+                        style={{ width: '100%', boxSizing: 'border-box' as const, fontFamily: 'monospace', fontSize: 12, resize: 'vertical' as const }}
                         value={editGcsJson}
                         onChange={e => setEditGcsJson(e.target.value)}
                         placeholder={bs.config?.credentials_json_set === true ? 'unchanged' : 'Paste the service account key (JSON)'}
@@ -2675,14 +2675,14 @@ function CreateBlobStoreModal({ blobStores, localBasePath, onClose }: { blobStor
                 <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--holo-text-dim)', marginBottom: 4, display: 'block' }}>Authentication</label>
                 <Select
                   value={gcsMode}
-                  onChange={v => { testReqSeq.current++; setTestResult(null); setGcsMode(v as GcsCredentialMode) }}
+                  onChange={v => { testReqSeq.current++; setTestResult(null); setErr(''); setGcsMode(v as GcsCredentialMode) }}
                   options={GCS_CREDENTIAL_OPTIONS}
                 />
               </div>
             </div>
             <div>
               <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--holo-text-dim)', marginBottom: 4, display: 'block' }}>Endpoint (leave empty for storage.googleapis.com)</label>
-              <HoloInput value={gcsEndpoint} onChange={e => { testReqSeq.current++; setTestResult(null); setGcsEndpoint(e.target.value) }} placeholder="http://localhost:4443 (emulator)" />
+              <HoloInput value={gcsEndpoint} onChange={e => { testReqSeq.current++; setTestResult(null); setGcsEndpoint(e.target.value) }} placeholder="http://localhost:4443 (emulator)" style={{ width: '100%', boxSizing: 'border-box' as const }} />
             </div>
             {gcsMode === 'json' && (
               <div>
@@ -2692,9 +2692,9 @@ function CreateBlobStoreModal({ blobStores, localBasePath, onClose }: { blobStor
                   rows={5}
                   spellCheck={false}
                   autoComplete="off"
-                  style={{ fontFamily: 'monospace', fontSize: 12, resize: 'vertical' as const }}
+                  style={{ width: '100%', boxSizing: 'border-box' as const, fontFamily: 'monospace', fontSize: 12, resize: 'vertical' as const }}
                   value={gcsJson}
-                  onChange={e => { testReqSeq.current++; setTestResult(null); setGcsJson(e.target.value) }}
+                  onChange={e => { testReqSeq.current++; setTestResult(null); setErr(''); setGcsJson(e.target.value) }}
                   placeholder="Paste the service account key (JSON)"
                 />
               </div>

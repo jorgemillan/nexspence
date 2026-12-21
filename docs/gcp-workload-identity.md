@@ -427,34 +427,65 @@ back, is checked against the store's allowed hosts before a token is attached.
   garbage collection on either keeps the other's blobs; the same holds for
   any two `gcs` stores on one bucket through any Google host. Use one store
   type per bucket.
+- **Never migrate a repository between two stores on the same bucket.** The
+  blob store migration copies each blob to the target and then deletes it
+  from the source. When both stores point at one bucket (an `s3` store on
+  `storage.googleapis.com` and a `gcs` store, two `gcs` stores, or the seeded
+  `default` and `docker` stores with `storage.default_type: gcs`), the copy
+  lands on the same object and the delete then removes it: the migration
+  reports success and the blobs are gone. The same happens today with two
+  `s3` stores on one bucket. To move from an `s3` store on Google's XML API to
+  a `gcs` store, give the `gcs` store a different bucket and migrate. To keep
+  the same bucket, do not migrate: point the repository at the new store
+  (`blobStoreId` in the repository update), so that new uploads go there
+  while existing assets keep being read through the store they were written
+  to, and keep that store until they are gone.
 - **Mixed versions (HA and rolling upgrades).** A node without `gcs` support
-  cannot open a `gcs` store (`unknown blob store type "gcs"`). Create `gcs`
-  stores and set `storage.default_type: gcs` only once every node runs a
-  version that has them.
+  cannot open a `gcs` store (`unknown blob store type "gcs"`), and it does not
+  know that `credentials_json` is a secret: it serves the whole service
+  account key, private key included, to every authenticated user who lists or
+  reads blob stores. Create `gcs` stores and set `storage.default_type: gcs`
+  only once every node runs a version that has them, and never run older
+  nodes next to newer ones while a `gcs` store holds a key.
 - **Rollback.** Migration 041 only widens the allowed store types, and an older
   version starts on a database that has it. Before going back to a version
   without `gcs`:
-  1. With `storage.default_type: gcs`, the older version refuses the setting
+  1. **Remove the keys first.** The older version serves `credentials_json`
+     in clear, private key included, to every authenticated user in the blob
+     store list, the store detail and its usage, whether or not the down
+     migration below has run. Migrate the repositories off the `gcs` stores
+     and delete those stores. Where that is not possible, at least clear the
+     key of every store in key mode (`PUT` with `"credentials_json": ""`). In
+     every case, revoke or rotate in IAM the service account keys that were
+     ever stored. In HA or a rolling update, do not run older nodes next to
+     newer ones while a `gcs` store holds a key: an older node exposes the
+     keys that a newer one stored.
+  2. With `storage.default_type: gcs`, the older version refuses the setting
      and does not start. Move the repositories of the seeded `default` and
-     `docker` stores to another store with the blob store migration, then set
-     `default_type` back. With data still in those stores there is no simple
-     way back.
-  2. Repositories on a `gcs` store answer `500` (`unknown blob store type
+     `docker` stores with the blob store migration to a store on **another**
+     bucket (or a local store), never from one seed to the other (they share
+     the bucket, see above), then set `default_type` back. With data still in
+     those stores there is no simple way back.
+  3. Repositories on a `gcs` store answer `500` (`unknown blob store type
      "gcs"`) on the older version, and garbage collection skips the store
-     without deleting anything. Migrate them first if they must keep serving.
-  3. If an `s3` store and a `gcs` store share a bucket (see above), the older
+     without deleting anything. Migrate them first, to a store on another
+     bucket, if they must keep serving.
+  4. If an `s3` store and a `gcs` store share a bucket (see above), the older
      version treats them as different stores again and garbage collection on
-     one can delete the other's blobs once they pass the minimum age. Migrate
-     or remove one of them first.
-  4. Optionally, run `migrate -d down` with the **current** version, the
+     one can delete the other's blobs once they pass the minimum age. Remove
+     one of them first, after moving its repositories to a store on another
+     bucket (not to the other store of the same bucket).
+  5. Optionally, run `migrate -d down` with the **current** version, the
      server stopped, before switching images: the older image cannot run that
-     down migration. It keeps existing `gcs` rows, but any later insert or
-     update of such a row fails, including usage recomputation for every
-     store, so delete the `gcs` stores (after migrating their repositories)
-     beforehand. Without it, the older version works with migration 041
+     down migration (`no current version found`). It keeps existing `gcs`
+     rows, but any later insert or update of such a row fails: while one is
+     left, usage recomputation (`POST /api/v1/blobstores/recompute-usage`)
+     answers `500` for every store, and so does a quota change on that store.
+     Delete the `gcs` stores (after migrating their repositories) beforehand.
+     Without the down migration, the older version works with migration 041
      applied.
-  5. With the Helm chart, set `storage.type` back before `helm rollback`: an
+  6. With the Helm chart, set `storage.type` back before `helm rollback`: an
      older chart refuses `storage.type=gcs`.
-  6. Objects already in the bucket are left alone, including abandoned
+  7. Objects already in the bucket are left alone, including abandoned
      `_append/` parts. Restoring a backup that has a `gcs` store on an older
      version fails to create that store and carries on with the rest.

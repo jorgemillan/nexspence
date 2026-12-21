@@ -1,5 +1,7 @@
 package domain
 
+import "net/url"
+
 const (
 	// ProxyPasswordKey is the proxyConfig entry holding the upstream proxy password.
 	ProxyPasswordKey = "proxy_password"
@@ -78,7 +80,13 @@ func redactedConfig(cfg map[string]any, secretKey, setKey string) map[string]any
 // its config, so blob store payloads can be served to any reader. When a
 // secret is stored, "<key>_set" is set to true in its place (secret_key
 // mirrors the established SecretKeySetKey marker). The input is untouched.
+// A gcs config is rebuilt from its closed list of keys instead (see
+// redactedGCSConfig).
 func RedactedBlobStore(bs BlobStore) BlobStore {
+	if bs.Type == "gcs" {
+		bs.Config = redactedGCSConfig(bs.Config)
+		return bs
+	}
 	for _, k := range blobStoreSecretKeys {
 		setKey := k + "_set"
 		if k == SecretKeyKey {
@@ -87,6 +95,39 @@ func RedactedBlobStore(bs BlobStore) BlobStore {
 		bs.Config = redactedConfig(bs.Config, k, setKey)
 	}
 	return bs
+}
+
+// redactedGCSConfig keeps only what a reader may see of a gcs config: bucket
+// and endpoint when they are strings, anonymous when it is a bool, and
+// credentials_json_set when a non-empty credentials_json string is stored.
+// Everything else is dropped, so a key outside the closed list that reached
+// the row without the handler's validation (a restored backup, SQL), such as
+// a loose private_key, is never served. Userinfo in the endpoint is removed,
+// and an endpoint that does not parse is dropped. A nil cfg stays nil.
+func redactedGCSConfig(cfg map[string]any) map[string]any {
+	if cfg == nil {
+		return nil
+	}
+	out := make(map[string]any, 4)
+	if s, ok := cfg["bucket"].(string); ok {
+		out["bucket"] = s
+	}
+	if s, ok := cfg["endpoint"].(string); ok {
+		if u, err := url.Parse(s); err == nil {
+			if u.User != nil {
+				u.User = nil
+				s = u.String()
+			}
+			out["endpoint"] = s
+		}
+	}
+	if b, ok := cfg["anonymous"].(bool); ok {
+		out["anonymous"] = b
+	}
+	if s, ok := cfg["credentials_json"].(string); ok && s != "" {
+		out["credentials_json_set"] = true
+	}
+	return out
 }
 
 // RedactedBlobStores applies RedactedBlobStore to every entry, leaving the input slice intact.

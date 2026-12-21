@@ -642,3 +642,72 @@ func TestBlobStoreGCS_HostileEndpoints(t *testing.T) {
 		assert.Contains(t, string(body), "outbound.cloud_auth.gcp.", name)
 	}
 }
+
+// Spec 50, R4 (T20 finding H2): a gcs row that reached the database without
+// the handler — a restored backup, SQL — with keys outside the closed list
+// of R2 (k) is still served to a non-admin with only bucket, endpoint,
+// anonymous and credentials_json_set, in the list, the detail and usage.
+func TestBlobStoreGCS_RowOutsideClosedList_NotServed(t *testing.T) {
+	server(t)
+	admin := login(t, "admin", "admin123")
+	dev := loginAsDeveloper(t, admin, "t50-h2-read")
+	ctx := context.Background()
+
+	rows := map[string]map[string]any{
+		"t50-h2-loose": {
+			"bucket": "t50-blobs", "endpoint": "https://storage.googleapis.com", "credentials_json": t50Key(t),
+			"private_key": "-----BEGIN PRIVATE KEY-----\n" + t50Mark + "\n-----END PRIVATE KEY-----\n", "private_key_id": t50Mark,
+		},
+		"t50-h2-object": {"bucket": "t50-blobs", "credentials_json": map[string]any{"private_key_id": t50Mark}, "x-extra": t50Mark},
+	}
+	want := map[string]map[string]any{
+		"t50-h2-loose":  {"bucket": "t50-blobs", "endpoint": "https://storage.googleapis.com", "credentials_json_set": true},
+		"t50-h2-object": {"bucket": "t50-blobs"},
+	}
+	for name, cfg := range rows {
+		_, err := pgtest.Pool(t).Exec(ctx, `INSERT INTO blob_stores (name, type, config) VALUES ($1, 'gcs', $2)`, name, jsonBody(t, cfg))
+		require.NoError(t, err)
+		t.Cleanup(func() { _, _ = pgtest.Pool(t).Exec(ctx, `DELETE FROM blob_stores WHERE name = $1`, name) })
+	}
+
+	for _, tok := range []string{dev, admin} {
+		code, _, body := doAs(t, http.MethodGet, "/service/rest/v1/blobstores", tok, nil)
+		require.Equal(t, http.StatusOK, code)
+		assertNoT50Secret(t, body, "list")
+		var list []struct {
+			Name   string         `json:"name"`
+			Config map[string]any `json:"config"`
+		}
+		require.NoError(t, json.Unmarshal(body, &list))
+		seen := 0
+		for _, bs := range list {
+			if w, ok := want[bs.Name]; ok {
+				seen++
+				assert.Equal(t, w, bs.Config, "list %s", bs.Name)
+			}
+		}
+		assert.Equal(t, len(want), seen)
+
+		for name, w := range want {
+			code, _, body = doAs(t, http.MethodGet, "/service/rest/v1/blobstores/"+name, tok, nil)
+			require.Equal(t, http.StatusOK, code, "%s", body)
+			assertNoT50Secret(t, body, "detail "+name)
+			var detail struct {
+				Config map[string]any `json:"config"`
+			}
+			require.NoError(t, json.Unmarshal(body, &detail))
+			assert.Equal(t, w, detail.Config, "detail %s", name)
+
+			code, _, body = doAs(t, http.MethodGet, "/api/v1/blob-stores/"+name+"/usage", tok, nil)
+			require.Equal(t, http.StatusOK, code, "%s", body)
+			assertNoT50Secret(t, body, "usage "+name)
+			var usage struct {
+				Store struct {
+					Config map[string]any `json:"config"`
+				} `json:"store"`
+			}
+			require.NoError(t, json.Unmarshal(body, &usage))
+			assert.Equal(t, w, usage.Store.Config, "usage %s", name)
+		}
+	}
+}
