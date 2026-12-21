@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/nexspence-oss/nexspence/internal/cloudauth"
+	"github.com/nexspence-oss/nexspence/internal/domain"
 	"github.com/nexspence-oss/nexspence/internal/storage"
 )
 
@@ -361,6 +362,34 @@ func TestValidateGCSConfig_Endpoint(t *testing.T) {
 	requireConfigError(t, err, "outbound.cloud_auth.gcp.enabled")
 	assert.NoError(t, storage.ValidateGCSConfig(map[string]any{"bucket": "t50-blobs", "credentials_json": sa}, off, storage.GCSValidateOptions{}))
 	assert.NoError(t, storage.ValidateGCSConfig(map[string]any{"bucket": "t50-blobs", "anonymous": true, "endpoint": listener}, off, storage.GCSValidateOptions{}))
+}
+
+// Readers see an endpoint the API accepted exactly as it was saved, and an
+// endpoint is served unchanged only when the API would accept it (R4; A-bis1
+// of T20 bis). Anonymous mode has the widest endpoint grammar (http and any
+// host), so it bounds every mode.
+func TestValidateGCSConfig_AcceptedEndpointServedAsStored(t *testing.T) {
+	newNoNetwork(t)
+	off := cloudauth.Policy{}
+	for _, ep := range []string{
+		"https://storage.googleapis.com", "https://storage.googleapis.com/", "https://storage.googleapis.com:443",
+		"https://storage.googleapis.com:", "HTTPS://Storage.GoogleAPIs.com", "Http://fake:4443/", "http://fake:4443",
+		"http://127.0.0.1:4443", "https://[::1]:4443", "http://[fe80::1]", "https://t50-gcs.googleapis.com",
+		"https://u:" + gcsMarker + "@storage.googleapis.com", "u:" + gcsMarker + "@fake", "//fake:4443", "fake:4443",
+		"https://storage.googleapis.com/x", "https://storage.googleapis.com/%2F", "https://storage.googleapis.com?a=1",
+		"https://storage.googleapis.com?", "https://storage.googleapis.com#f", "https://storage.googleapis.com#",
+		"https://attacker.example#@storage.googleapis.com", "ftp://fake", "https:///x", "https://", "https://:443",
+		"https:fake", "https://host:port%zz", " https://storage.googleapis.com",
+	} {
+		accepted := storage.ValidateGCSConfig(map[string]any{"bucket": "t50-blobs", "endpoint": ep, "anonymous": true}, off, storage.GCSValidateOptions{}) == nil
+		got, served := domain.RedactedBlobStore(domain.BlobStore{Type: "gcs", Config: map[string]any{"endpoint": ep}}).Config["endpoint"]
+		if accepted {
+			assert.True(t, served && got == ep, "accepted %q is served as %q", ep, got)
+		}
+		if served && got == ep {
+			assert.True(t, accepted, "%q is served unchanged but the API refuses it", ep)
+		}
+	}
 }
 
 // The validator's options: what an Update checks before the merge, what it

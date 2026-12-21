@@ -454,12 +454,20 @@ back, is checked against the store's allowed hosts before a token is attached.
      in clear, private key included, to every authenticated user in the blob
      store list, the store detail and its usage, whether or not the down
      migration below has run. Migrate the repositories off the `gcs` stores
-     and delete those stores. Where that is not possible, at least clear the
-     key of every store in key mode (`PUT` with `"credentials_json": ""`). In
-     every case, revoke or rotate in IAM the service account keys that were
-     ever stored. In HA or a rolling update, do not run older nodes next to
-     newer ones while a `gcs` store holds a key: an older node exposes the
-     keys that a newer one stored.
+     and delete those stores. In every case, revoke or rotate in IAM the
+     service account keys that were ever stored: it is the only step that
+     also covers a key that cannot be removed, such as the one of the seeded
+     `default` and `docker` stores while they are the fallback. Clearing the
+     key in place is not a way around this with the default settings: a
+     `PUT` with `"credentials_json": ""` turns the store to the server's
+     Application Default Credentials, and with
+     `outbound.cloud_auth.gcp.enabled: false` the server answers `400` and
+     keeps the key. It only works with ADC turned on (and the endpoint's host
+     in `outbound.cloud_auth.gcp.allowed_hosts`), or with `"anonymous": true`,
+     the store's `bucket` and an `endpoint` in the same request, which leaves
+     the store without credentials. In HA or a rolling update, do not run
+     older nodes next to newer ones while a `gcs` store holds a key: an older
+     node exposes the keys that a newer one stored.
   2. With `storage.default_type: gcs`, the older version refuses the setting
      and does not start. Move the repositories of the seeded `default` and
      `docker` stores with the blob store migration to a store on **another**

@@ -1,6 +1,9 @@
 package domain
 
-import "net/url"
+import (
+	"net/url"
+	"strings"
+)
 
 const (
 	// ProxyPasswordKey is the proxyConfig entry holding the upstream proxy password.
@@ -102,8 +105,8 @@ func RedactedBlobStore(bs BlobStore) BlobStore {
 // credentials_json_set when a non-empty credentials_json string is stored.
 // Everything else is dropped, so a key outside the closed list that reached
 // the row without the handler's validation (a restored backup, SQL), such as
-// a loose private_key, is never served. Userinfo in the endpoint is removed,
-// and an endpoint that does not parse is dropped. A nil cfg stays nil.
+// a loose private_key, is never served. The endpoint is served as
+// redactedGCSEndpoint leaves it. A nil cfg stays nil.
 func redactedGCSConfig(cfg map[string]any) map[string]any {
 	if cfg == nil {
 		return nil
@@ -113,12 +116,8 @@ func redactedGCSConfig(cfg map[string]any) map[string]any {
 		out["bucket"] = s
 	}
 	if s, ok := cfg["endpoint"].(string); ok {
-		if u, err := url.Parse(s); err == nil {
-			if u.User != nil {
-				u.User = nil
-				s = u.String()
-			}
-			out["endpoint"] = s
+		if ep, ok := redactedGCSEndpoint(s); ok {
+			out["endpoint"] = ep
 		}
 	}
 	if b, ok := cfg["anonymous"].(bool); ok {
@@ -128,6 +127,32 @@ func redactedGCSConfig(cfg map[string]any) map[string]any {
 		out["credentials_json_set"] = true
 	}
 	return out
+}
+
+// redactedGCSEndpoint returns what a reader may see of a gcs endpoint, and
+// false when it must not be served at all. Empty (the public endpoint) and the
+// shape the gcs validator accepts — an absolute http or https URL, in any
+// case, with a host, an optional port and no path beyond "/" — are returned
+// as stored, minus any userinfo. Anything else, including a query or a
+// fragment, can only come from a restored backup or SQL and may hide a
+// secret that is not userinfo ("user:secret@host" without a scheme,
+// "?key=secret"), so it is not served.
+func redactedGCSEndpoint(s string) (string, bool) {
+	if s == "" {
+		return s, true
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Opaque != "" || u.Host == "" || u.Hostname() == "" ||
+		(u.Scheme != "http" && u.Scheme != "https") ||
+		(u.Path != "" && u.Path != "/") || u.RawPath != "" ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
+		return "", false
+	}
+	if u.User != nil {
+		u.User = nil
+		return u.String(), true
+	}
+	return s, true
 }
 
 // RedactedBlobStores applies RedactedBlobStore to every entry, leaving the input slice intact.

@@ -646,7 +646,9 @@ func TestBlobStoreGCS_HostileEndpoints(t *testing.T) {
 // Spec 50, R4 (T20 finding H2): a gcs row that reached the database without
 // the handler — a restored backup, SQL — with keys outside the closed list
 // of R2 (k) is still served to a non-admin with only bucket, endpoint,
-// anonymous and credentials_json_set, in the list, the detail and usage.
+// anonymous and credentials_json_set, in the list, the detail and usage. An
+// endpoint outside the shape the API accepts, which may hide a secret that is
+// not userinfo, is not served either (A-bis1 of T20 bis).
 func TestBlobStoreGCS_RowOutsideClosedList_NotServed(t *testing.T) {
 	server(t)
 	admin := login(t, "admin", "admin123")
@@ -658,11 +660,19 @@ func TestBlobStoreGCS_RowOutsideClosedList_NotServed(t *testing.T) {
 			"bucket": "t50-blobs", "endpoint": "https://storage.googleapis.com", "credentials_json": t50Key(t),
 			"private_key": "-----BEGIN PRIVATE KEY-----\n" + t50Mark + "\n-----END PRIVATE KEY-----\n", "private_key_id": t50Mark,
 		},
-		"t50-h2-object": {"bucket": "t50-blobs", "credentials_json": map[string]any{"private_key_id": t50Mark}, "x-extra": t50Mark},
+		"t50-h2-object":   {"bucket": "t50-blobs", "credentials_json": map[string]any{"private_key_id": t50Mark}, "x-extra": t50Mark},
+		"t50-h2-noscheme": {"bucket": "t50-blobs", "anonymous": true, "endpoint": "u:" + t50Mark + "@t50-gcs-http"},
+		"t50-h2-query":    {"bucket": "t50-blobs", "credentials_json": t50Key(t), "endpoint": "https://storage.googleapis.com/?key=" + t50Mark},
+		"t50-h2-fragment": {"bucket": "t50-blobs", "anonymous": true, "endpoint": "http://t50-gcs-http#" + t50Mark},
+		"t50-h2-userinfo": {"bucket": "t50-blobs", "anonymous": true, "endpoint": "HTTP://u:" + t50Mark + "@t50-gcs-http:4443"},
 	}
 	want := map[string]map[string]any{
-		"t50-h2-loose":  {"bucket": "t50-blobs", "endpoint": "https://storage.googleapis.com", "credentials_json_set": true},
-		"t50-h2-object": {"bucket": "t50-blobs"},
+		"t50-h2-loose":    {"bucket": "t50-blobs", "endpoint": "https://storage.googleapis.com", "credentials_json_set": true},
+		"t50-h2-object":   {"bucket": "t50-blobs"},
+		"t50-h2-noscheme": {"bucket": "t50-blobs", "anonymous": true},
+		"t50-h2-query":    {"bucket": "t50-blobs", "credentials_json_set": true},
+		"t50-h2-fragment": {"bucket": "t50-blobs", "anonymous": true},
+		"t50-h2-userinfo": {"bucket": "t50-blobs", "anonymous": true, "endpoint": "http://t50-gcs-http:4443"},
 	}
 	for name, cfg := range rows {
 		_, err := pgtest.Pool(t).Exec(ctx, `INSERT INTO blob_stores (name, type, config) VALUES ($1, 'gcs', $2)`, name, jsonBody(t, cfg))

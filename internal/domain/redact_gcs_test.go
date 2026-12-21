@@ -151,3 +151,84 @@ func TestRedactedBlobStore_OtherTypesUnchanged(t *testing.T) {
 		}, got.Config, typ)
 	}
 }
+
+// The endpoint is served only in the shape the gcs validator accepts: an
+// absolute http or https URL (any case) with a host, an optional port and no
+// path beyond "/", query or fragment. Userinfo is removed as before. Any
+// other string, which can only arrive by restore or SQL, is dropped instead
+// of served, since it may carry a secret that url.Parse does not see as
+// userinfo (A-bis1 of T20 bis). An endpoint the API accepts is served
+// exactly as stored.
+func TestRedactedBlobStore_GCS_EndpointShape(t *testing.T) {
+	t.Parallel()
+	served := []string{
+		"",
+		"https://storage.googleapis.com",
+		"https://storage.googleapis.com/",
+		"https://storage.googleapis.com:443",
+		"HTTPS://Storage.GoogleAPIs.com",
+		"Https://storage.googleapis.com:8443/",
+		"http://gcs-fake:4443",
+		"http://127.0.0.1:4443",
+		"https://[::1]:4443",
+		"http://[fe80::1]",
+	}
+	for _, ep := range served {
+		t.Run("served "+ep, func(t *testing.T) {
+			t.Parallel()
+			got := RedactedBlobStore(BlobStore{Type: "gcs", Config: map[string]any{"bucket": "b", "endpoint": ep}})
+			require.Equal(t, map[string]any{"bucket": "b", "endpoint": ep}, got.Config)
+		})
+	}
+
+	stripped := map[string]string{
+		"https://user:T50-SECRET-MARK@storage.googleapis.com": "https://storage.googleapis.com",
+		"https://T50-SECRET-MARK@storage.googleapis.com/":     "https://storage.googleapis.com/",
+		"HTTP://u:T50-SECRET-MARK@gcs-fake:4443":              "http://gcs-fake:4443",
+		"https://u:T50-SECRET-MARK@[::1]:4443":                "https://[::1]:4443",
+	}
+	for ep, want := range stripped {
+		t.Run("userinfo "+want, func(t *testing.T) {
+			t.Parallel()
+			got := RedactedBlobStore(BlobStore{Type: "gcs", Config: map[string]any{"bucket": "b", "endpoint": ep}})
+			require.Equal(t, map[string]any{"bucket": "b", "endpoint": want}, got.Config)
+		})
+	}
+
+	dropped := []string{
+		"u:T50-SECRET-MARK@t50-gcs-http",
+		"t50-gcs-http:T50-SECRET-MARK",
+		"//u:T50-SECRET-MARK@t50-gcs-http",
+		"t50-gcs-http/T50-SECRET-MARK",
+		"https:T50-SECRET-MARK@storage.googleapis.com",
+		"mailto:T50-SECRET-MARK@storage.googleapis.com",
+		"https://storage.googleapis.com/?key=T50-SECRET-MARK",
+		"https://storage.googleapis.com?key=T50-SECRET-MARK",
+		"https://u:T50-SECRET-MARK@storage.googleapis.com?key=T50-SECRET-MARK",
+		"https://storage.googleapis.com?",
+		"https://storage.googleapis.com#T50-SECRET-MARK",
+		"https://storage.googleapis.com/#T50-SECRET-MARK",
+		"https://storage.googleapis.com#",
+		"https://storage.googleapis.com/T50-SECRET-MARK",
+		"https://storage.googleapis.com/b/T50-SECRET-MARK/",
+		"https://storage.googleapis.com/%2F",
+		"ftp://storage.googleapis.com",
+		"ftp://u:T50-SECRET-MARK@storage.googleapis.com",
+		"gs://T50-SECRET-MARK",
+		"file:///T50-SECRET-MARK",
+		"https:///T50-SECRET-MARK",
+		"https://",
+		"https://:443",
+		"https://u:T50-SECRET-MARK@",
+	}
+	for _, ep := range dropped {
+		t.Run("dropped "+ep, func(t *testing.T) {
+			t.Parallel()
+			got := RedactedBlobStore(BlobStore{Type: "gcs", Config: map[string]any{"bucket": "b", "endpoint": ep, "anonymous": true}})
+			require.Equal(t, map[string]any{"bucket": "b", "anonymous": true}, got.Config)
+			raw, err := json.Marshal(got)
+			require.NoError(t, err)
+			require.NotContains(t, string(raw), "T50-SECRET-MARK")
+		})
+	}
+}
