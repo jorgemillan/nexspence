@@ -464,8 +464,11 @@ back, is checked against the store's allowed hosts before a token is attached.
      `outbound.cloud_auth.gcp.enabled: false` the server answers `400` and
      keeps the key. It only works with ADC turned on (and the endpoint's host
      in `outbound.cloud_auth.gcp.allowed_hosts`), or with `"anonymous": true`,
-     the store's `bucket` and an `endpoint` in the same request, which leaves
-     the store without credentials. In HA or a rolling update, do not run
+     which leaves the store without credentials. Either way the request must
+     resend the store's `bucket` and `endpoint`, because a `PUT` replaces the
+     whole config: without `bucket` it fails with `400` and the key stays, and
+     without `endpoint` the store moves to `storage.googleapis.com` (with ADC,
+     a `400` unless that host is allowed). In HA or a rolling update, do not run
      older nodes next to newer ones while a `gcs` store holds a key: an older
      node exposes the keys that a newer one stored.
   2. With `storage.default_type: gcs`, the older version refuses the setting
